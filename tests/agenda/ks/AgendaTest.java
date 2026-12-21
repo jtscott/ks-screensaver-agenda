@@ -47,8 +47,11 @@ public final class AgendaTest {
                 finally { pendingRequests--; }
             };
         }
+        /** Every command sent, by name, in order. */
+        final List<String> sent = new ArrayList<>();
         public void executeCommand(String command, Map<String, Object> arguments, CommandCallback callback) {
             if (command.equals("getAlarmState")) {
+                if (!alarmBusy) sent.add(command);
                 assert subscriptions.contains("alarm.state");
                 if (alarmBusy) throw new IllegalStateException("too_many_pending");
                 alarmRead = request(callback);
@@ -65,8 +68,10 @@ public final class AgendaTest {
                 return;
             }
             if (commandsBusy) throw new IllegalStateException("At most 8 KS commands may be pending");
+            sent.add(command);
+            if (command.equals("getCalendars")) assert subscriptions.contains("calendars.state") : "subscribe first, then read";
+            commandCallbacks.put(command, request(callback));
             commands.add(command + " " + arguments);
-            commandCallbacks.put(command, callback);
         }
         /** The pending get_events callback per calendar, in call order. */
         final Map<String, CommandCallback> haCalls = new LinkedHashMap<>();
@@ -130,7 +135,15 @@ public final class AgendaTest {
             return true;
         }
         public void haUnsubscribe(String key) { haSubscriptions.remove(key); }
+        /** KS 2026.12.16 and older, and 2026.12.27 and older: the kiosk's calendars, the active user. */
+        boolean noCalendars, noUser;
+        /** Turns the calendars.state subscribe away as busy this many more times. */
+        int calendarsBusy, userBusy;
         public void subscribe(String event) {
+            if (event.equals("calendars.state") && noCalendars) throw new IllegalArgumentException("Unknown event: " + event);
+            if (event.equals("calendars.state") && calendarsBusy > 0 && calendarsBusy-- > 0) throw new IllegalStateException("too_many_pending");
+            if (event.equals("user.state") && noUser) throw new IllegalArgumentException("Unknown event: " + event);
+            if (event.equals("user.state") && userBusy > 0 && userBusy-- > 0) throw new IllegalStateException("too_many_pending");
             if (event.equals("alarm.state") && !alarmSupported) throw new IllegalArgumentException("Unknown event");
             if (noAppearance && event.equals("screensaver.appearance")) throw new IllegalArgumentException("Unknown event: " + event);
             subscriptions.add(event);
@@ -205,6 +218,7 @@ public final class AgendaTest {
 
     public static void main(String[] args) {
         kioskAlarms();
+        kioskCalendars();
         eventFilters();
         // Parsing keeps good events, skips unusable ones and names untitled ones.
         Map<String, Object> noTitle = event(null, "2026-10-08T12:00:00-06:00", "2026-10-08T13:00:00-06:00");
@@ -1449,6 +1463,400 @@ public final class AgendaTest {
         retries.remove(0).run();
         assert full.pendingRequests == 8 && full.alarmRead != null && retries.isEmpty();
         six.stop();
+    }
+
+    static Map<String, Object> chip(String entity, String name, String color, boolean hidden) {
+        return settings("entity", entity, "name", name, "color", color, "person", null, "hidden", hidden);
+    }
+
+    /** getCalendars' answer, which calendars.state also carries. */
+    static Map<String, Object> chips(Map<?, ?>... calendars) {
+        return settings("calendars", Arrays.asList((Object[]) calendars));
+    }
+
+    static Map<String, Object> fromKiosk(Object... rows) {
+        return settings("source", "The kiosk's calendars", "calendars", Arrays.asList(rows));
+    }
+
+    static AgendaPlugin kioskPlugin(List<Runnable> retries) {
+        AgendaPlugin plugin = new AgendaPlugin();
+        plugin.clock = Clock.fixed(NOW.toInstant(), ZONE);
+        plugin.later = (task, millis) -> retries.add(task);
+        return plugin;
+    }
+
+    static Map<String, AgendaSettings.Style> cardCalendars(Host host) {
+        return ((AgendaCard) host.factory).calendars;
+    }
+
+    static List<String> summaries(Host host) {
+        List<String> out = new ArrayList<>();
+        for (AgendaEvent event : cardEvents(host)) out.add(event.summary);
+        return out;
+    }
+
+    static void kioskCalendars() {
+        Map<String, Object> dentist = event("Dentist", "2026-10-08T15:00:00-06:00", "2026-10-08T16:00:00-06:00");
+        Map<String, Object> soccer = event("Soccer", "2026-10-08T17:00:00-06:00", "2026-10-08T18:00:00-06:00");
+        Map<String, Object> secret = event("Private: doctor", "2026-10-08T12:00:00-06:00", "2026-10-08T13:00:00-06:00");
+        List<Runnable> retries = new ArrayList<>();
+        assert !AgendaSettings.parse(family()).kioskCalendars && AgendaSettings.parse(fromKiosk()).kioskCalendars;
+
+        // Six rows and KS's full budget: before the kiosk answers, nothing from the rows is read or shown.
+        Host full = new Host();
+        full.enforceStartupBudget = true;
+        full.alarmSupported = true;
+        AgendaPlugin six = kioskPlugin(retries);
+        List<Object> rows = new ArrayList<>();
+        for (int i = 0; i < 6; i++) rows.add(settings("calendar", "calendar.c" + i, "name", "Row " + i, "color", "#000000"));
+        ((Map<String, Object>) rows.get(1)).put("icon", "mdi:lock");
+        ((Map<String, Object>) rows.get(1)).put("filters", Collections.singletonList(settings("mode", "Prefix", "text", "Private:")));
+        six.start(full, fromKiosk(rows.toArray()));
+        assert full.subscriptions.containsAll(Arrays.asList("calendars.state", "user.state")) : full.subscriptions;
+        assert full.commands.equals(Collections.singletonList("getCalendars {}")) && full.haCalls.isEmpty() : full.commands;
+        assert full.status.equals("Reading the kiosk's calendars…") && !full.statusError : full.status;
+        assert full.sent.get(full.sent.size() - 1).equals("getCalendars") && full.sent.contains("getAlarmState") : "the read goes last: " + full.sent;
+        assert full.calls.isEmpty() && full.haCalls.isEmpty() && six.calendars().isEmpty() : "no rows before the answer";
+        // Its answer comes first, with the other start reads out: KS order, a hidden chip left out, the first 6 of the 7.
+        // Only four reads fit beside them; the other two go as soon as reads come back, not at the next refresh.
+        List<Map<?, ?>> kiosk = new ArrayList<>();
+        kiosk.add(chip("calendar.c7", "Seven", "#070707", false));
+        kiosk.add(chip("calendar.c6", "Six", "#060606", true));
+        for (int i = 5; i >= 0; i--) kiosk.add(chip("calendar.c" + i, "Chip " + i, "#00000" + i, false));
+        full.commandCallbacks.get("getCalendars").onResult(true, chips(kiosk.toArray(new Map<?, ?>[0])), null);
+        assert new ArrayList<>(full.haCalls.keySet()).equals(Arrays.asList("calendar.c7", "calendar.c5", "calendar.c4", "calendar.c3")) : full.haCalls.keySet();
+        full.appearanceRead.onResult(true, settings("view", "clock"), null);
+        full.alarmRead.onResult(true, settings("phase", "idle"), null);
+        Set<String> read = new HashSet<>();
+        for (int pass = 0; pass < 2; pass++) {
+            // The screensaver read last, so its own read cannot stand in for the retry.
+            if (pass == 1) full.pendingRead.onResult(true, true, null);
+            while (!full.haCalls.isEmpty()) {
+                String calendar = full.haCalls.keySet().iterator().next();
+                read.add(calendar);
+                full.haCalls.remove(calendar).onResult(true, answer(calendar, calendar.equals("calendar.c1") ? secret : dentist), null);
+            }
+            if (pass == 0) assert read.size() == 6 : "refused reads go once the others are back: " + read;
+        }
+        assert read.equals(new HashSet<>(Arrays.asList("calendar.c7", "calendar.c5", "calendar.c4", "calendar.c3", "calendar.c2", "calendar.c1"))) : read;
+        assert !full.status.contains("busy") && !full.statusError : full.status;
+        assert !full.calls.isEmpty() && !full.calls.contains("hide") : full.calls;
+        Map<String, AgendaSettings.Style> drawn = cardCalendars(full);
+        assert new ArrayList<>(drawn.keySet()).equals(Arrays.asList("calendar.c7", "calendar.c5", "calendar.c4", "calendar.c3", "calendar.c2", "calendar.c1"));
+        AgendaSettings.Style seven = drawn.get("calendar.c7"), five = drawn.get("calendar.c5"), one = drawn.get("calendar.c1");
+        assert seven.name.equals("Seven") && seven.color.equals("#070707") && seven.icon.isEmpty() : "the chip's name and color";
+        assert five.name.equals("Row 5") && five.color.equals("#000005") : "a row's name, never its color";
+        assert one.icon.equals("mdi:lock") && one.hides("Private: doctor") : "a row's icon and filters";
+        assert !summaries(full).contains("Private: doctor") && summaries(full).size() == 5 : summaries(full);
+        assert full.status.equals("5 events from 6 of 7 calendars from Kiosk Satellite. Showing.") : full.status;
+        six.stop();
+
+        // No rows: chip names and colors, an event beating an older read, adds, removals and color changes.
+        Host host = new Host();
+        AgendaPlugin plugin = kioskPlugin(retries);
+        plugin.start(host, fromKiosk());
+        host.pendingRead.onResult(true, true, null);
+        PluginHost.CommandCallback first = host.commandCallbacks.get("getCalendars");
+        first.onResult(true, chips(chip("calendar.a", "Alice", "#FF0000", false), chip("calendar.b", "Bob", "#0000FF", false)), null);
+        host.haCalls.remove("calendar.a").onResult(true, answer("calendar.a", dentist), null);
+        host.haCalls.remove("calendar.b").onResult(true, answer("calendar.b", soccer), null);
+        assert !host.calls.contains("hide") && summaries(host).equals(Arrays.asList("Dentist", "Soccer"));
+        assert cardCalendars(host).get("calendar.b").name.equals("Bob") && cardCalendars(host).get("calendar.a").color.equals("#FF0000");
+        assert host.status.equals("2 events from 2 calendars from Kiosk Satellite. Showing.") : host.status;
+        // A color change redraws without reading.
+        int before = host.calls.size();
+        plugin.onEvent("ks.calendars.state", chips(chip("calendar.a", "Alice", "#00FF00", false), chip("calendar.b", "Bob", "#0000FF", false)));
+        assert host.calls.size() == before + 1 && host.haCalls.isEmpty() && cardCalendars(host).get("calendar.a").color.equals("#00FF00");
+        // A profile switch whose read fails takes the last profile's calendars off at once, then tries again.
+        plugin.onEvent("ks.user.state", settings("id", "guest", "isGuest", true));
+        host.commandCallbacks.get("getCalendars").onResult(false, null, "timeout");
+        assert host.calls.get(host.calls.size() - 1).equals("hide") && plugin.calendars().isEmpty() && retries.size() == 1 : host.calls;
+        assert host.status.equals("Reading the kiosk's calendars…") : host.status;
+        retries.remove(0).run();
+        host.commandCallbacks.get("getCalendars").onResult(true, chips(chip("calendar.a", "Alice", "#00FF00", false), chip("calendar.b", "Bob", "#0000FF", false)), null);
+        host.haCalls.remove("calendar.a").onResult(true, answer("calendar.a", dentist), null);
+        host.haCalls.remove("calendar.b").onResult(true, answer("calendar.b", soccer), null);
+        assert host.calls.get(host.calls.size() - 1).equals("show") && summaries(host).equals(Arrays.asList("Dentist", "Soccer"));
+        // A retry from before an event does nothing: the event already brought the list.
+        plugin.onEvent("ks.user.state", settings("id", "sam"));
+        host.commandCallbacks.get("getCalendars").onResult(false, null, "timeout");
+        plugin.onEvent("ks.calendars.state", chips(chip("calendar.a", "Alice", "#00FF00", false), chip("calendar.b", "Bob", "#0000FF", false)));
+        host.haCalls.remove("calendar.a").onResult(true, answer("calendar.a", dentist), null);
+        host.haCalls.remove("calendar.b").onResult(true, answer("calendar.b", soccer), null);
+        int sentBefore = host.commands.size();
+        retries.remove(0).run();
+        assert host.commands.size() == sentBefore && retries.isEmpty() : "a stale retry sends nothing";
+        // A payload it cannot read asks instead, and does not void a read already out.
+        plugin.onEvent("ks.user.state", settings("id", "sam"));
+        PluginHost.CommandCallback outstanding = host.commandCallbacks.get("getCalendars");
+        plugin.onEvent("ks.calendars.state", settings("calendars", "garbled"));
+        assert host.commands.size() == sentBefore + 2 && plugin.calendars().size() == 2 : host.commands;
+        outstanding.onResult(true, chips(chip("calendar.a", "Alice", "#00FF00", false), chip("calendar.b", "Bob", "#0000FF", false),
+            chip("calendar.c", "Cara", "#FFFF00", false)), null);
+        assert host.haCalls.containsKey("calendar.c") : "the read out before the garbled event still counts";
+        for (String calendar : new ArrayList<>(host.haCalls.keySet())) host.haCalls.remove(calendar).onResult(true, answer(calendar, calendar.equals("calendar.b") ? soccer : dentist), null);
+        host.commandCallbacks.get("getCalendars").onResult(true, chips(chip("calendar.a", "Alice", "#00FF00", false), chip("calendar.b", "Bob", "#0000FF", false)), null);
+        assert host.haCalls.isEmpty() && plugin.calendars().size() == 2 && host.calls.get(host.calls.size() - 1).equals("show");
+        // A profile switch reads again; an event that comes first wins over that older read.
+        int asked = host.commands.size();
+        plugin.onEvent("ks.user.state", settings("id", "guest", "isGuest", true));
+        assert host.commands.size() == asked + 1 : "user.state reads getCalendars again";
+        PluginHost.CommandCallback older = host.commandCallbacks.get("getCalendars");
+        plugin.onEvent("ks.calendars.state", chips(chip("calendar.a", "Alice", "#00FF00", false), chip("calendar.b", "Bob", "#0000FF", false),
+            chip("calendar.c", "Cara", "#FFFF00", false)));
+        assert host.haCalls.keySet().containsAll(Arrays.asList("calendar.a", "calendar.b", "calendar.c")) : "an added calendar reads";
+        older.onResult(true, chips(chip("calendar.a", "Alice", "#00FF00", false)), null);
+        assert plugin.calendars().size() == 3 : "the older read must not undo the event";
+        // Removals take their events off at once, with reads still out, and read nothing.
+        int shows = host.calls.size();
+        plugin.onEvent("ks.calendars.state", chips(chip("calendar.a", "Alice", "#00FF00", false)));
+        assert host.calls.size() == shows + 1 && summaries(host).equals(Collections.singletonList("Dentist")) : summaries(host);
+        host.haCalls.remove("calendar.b").onResult(true, answer("calendar.b", soccer), null);
+        assert summaries(host).equals(Collections.singletonList("Dentist")) : "a removed calendar's late read stays out";
+        plugin.onEvent("ks.calendars.state", chips(chip("calendar.a", "Alice", "#00FF00", true)));
+        assert host.calls.get(host.calls.size() - 1).equals("hide") && host.haCalls.size() == 2 : host.calls;
+        assert host.status.startsWith("Kiosk Satellite shows no calendars.") : host.status;
+        host.haCalls.remove("calendar.a").onResult(true, answer("calendar.a", dentist), null);
+        host.haCalls.remove("calendar.c").onResult(true, answer("calendar.c", dentist), null);
+        assert host.calls.get(host.calls.size() - 1).equals("hide") : "a late read cannot bring a hidden calendar back";
+
+        // Turning the source off unsubscribes and reads the rows; on again starts over and ignores a read from before.
+        plugin.onEvent("ks.calendars.state", chips(chip("calendar.a", "Alice", "#00FF00", false)));
+        host.haCalls.remove("calendar.a").onResult(true, answer("calendar.a", dentist), null);
+        plugin.onEvent("ks.user.state", settings("id", "sam"));
+        PluginHost.CommandCallback stale = host.commandCallbacks.get("getCalendars");
+        plugin.configure(family());
+        assert !host.subscriptions.contains("calendars.state") && !host.subscriptions.contains("user.state");
+        assert host.haCalls.keySet().equals(Collections.singleton("calendar.family")) && plugin.calendars().keySet().equals(Collections.singleton("calendar.family"));
+        host.haCalls.remove("calendar.family").onResult(true, answer("calendar.family", soccer), null);
+        assert summaries(host).equals(Collections.singletonList("Soccer"));
+        Map<String, Object> on = fromKiosk(settings("calendar", "calendar.family"));
+        plugin.configure(on);
+        assert host.subscriptions.contains("calendars.state") && plugin.calendars().isEmpty() && host.calls.get(host.calls.size() - 1).equals("hide");
+        assert host.status.equals("Reading the kiosk's calendars…") : host.status;
+        stale.onResult(true, chips(chip("calendar.a", "Alice", "#00FF00", false)), null);
+        assert plugin.calendars().isEmpty() && host.haCalls.isEmpty() : "a read from before turning off is stale";
+        host.commandCallbacks.get("getCalendars").onResult(true, chips(chip("calendar.family", "Family", "#123456", false)), null);
+        assert host.haCalls.keySet().equals(Collections.singleton("calendar.family"));
+        host.haCalls.remove("calendar.family").onResult(true, answer("calendar.family", soccer), null);
+        assert cardCalendars(host).get("calendar.family").name.equals("Family") && cardCalendars(host).get("calendar.family").color.equals("#123456");
+
+        // A failed or busy read retries with backoff and never falls back to the rows.
+        host.commandsBusy = true;
+        plugin.onEvent("ks.user.state", settings("id", "sam"));
+        host.commandsBusy = false;
+        assert retries.size() == 1;
+        retries.remove(0).run();
+        host.commandCallbacks.get("getCalendars").onResult(false, null, "timeout");
+        assert retries.size() == 1 && host.subscriptions.contains("calendars.state") && plugin.calendars().isEmpty() : "cleared, never the rows";
+        assert host.status.equals("Reading the kiosk's calendars…") : host.status;
+        // stop() leaves the subscriptions to KS, and a retry after it sends nothing.
+        asked = host.commands.size();
+        plugin.stop();
+        assert host.subscriptions.contains("calendars.state") && host.subscriptions.contains("user.state") : "stop does not unsubscribe";
+        // start() resets: the old list is gone until the new host answers, and the old host's retry stays quiet.
+        Host again = new Host();
+        plugin.start(again, on);
+        assert plugin.calendars().isEmpty() && again.commands.equals(Collections.singletonList("getCalendars {}"));
+        retries.remove(0).run();
+        assert host.commands.size() == asked && again.commands.size() == 1 : "no read on the old host after stop";
+        again.commandCallbacks.get("getCalendars").onResult(false, null, "timeout");
+        assert retries.size() == 1;
+        retries.remove(0).run();
+        again.commandCallbacks.get("getCalendars").onResult(true, chips(chip("calendar.family", "Family", "#123456", false)), null);
+        assert again.haCalls.keySet().equals(Collections.singleton("calendar.family"));
+        plugin.stop();
+
+        // A restart on the same object after a session that showed the rows draws nothing before the kiosk answers.
+        Host shownHost = new Host();
+        AgendaPlugin reused = kioskPlugin(retries);
+        reused.start(shownHost, family());
+        shownHost.pendingRead.onResult(true, true, null);
+        shownHost.haCalls.remove("calendar.family").onResult(true, answer("calendar.family", dentist), null);
+        assert shownHost.calls.equals(Collections.singletonList("show"));
+        reused.stop();
+        Host fresh = new Host();
+        reused.start(fresh, fromKiosk(settings("calendar", "calendar.family")));
+        fresh.pendingRead.onResult(true, true, null);
+        assert fresh.calls.isEmpty() && fresh.haCalls.isEmpty() && fresh.status.equals("Reading the kiosk's calendars…") : fresh.calls + " " + fresh.status;
+        fresh.commandCallbacks.get("getCalendars").onResult(true, chips(chip("calendar.family", "Family", "#123456", false)), null);
+        assert fresh.haCalls.keySet().equals(Collections.singleton("calendar.family")) : "pending starts over too";
+        assert fresh.calls.isEmpty() : "the last session's answers do not show before this one's read";
+        reused.stop();
+        // Nor does the last session's screensaver state: the card waits for this session's read.
+        Host third = new Host();
+        reused.start(third, family());
+        third.haCalls.remove("calendar.family").onResult(true, answer("calendar.family", dentist), null);
+        assert third.calls.isEmpty() : third.calls;
+        reused.stop();
+        // Nor the last session's kiosk list: a profile may have changed while stopped.
+        Host fourth = new Host();
+        reused.start(fourth, fromKiosk());
+        fourth.commandCallbacks.get("getCalendars").onResult(true, chips(chip("calendar.a", "Alice", "#FF0000", false)), null);
+        reused.stop();
+        reused.start(new Host(), fromKiosk());
+        assert reused.calendars().isEmpty() : "the old list is gone until KS answers";
+        reused.stop();
+
+        // KS stays full: a batch it turns partly away is tried again once when the reads are back, not back to back.
+        Host packed = new Host();
+        packed.enforceStartupBudget = true;
+        packed.alarmSupported = true;
+        AgendaPlugin crowdedReads = kioskPlugin(retries);
+        List<Object> sixRows = new ArrayList<>();
+        for (int i = 0; i < 6; i++) sixRows.add(settings("calendar", "calendar.c" + i));
+        crowdedReads.start(packed, settings("calendars", sixRows));
+        for (int i = 0; i < 6; i++) packed.haCalls.remove("calendar.c" + i).onResult(true, answer("calendar.c" + i, dentist), null);
+        retries.remove(0).run(); // the alarm read takes a third slot, and it, appearance and the screensaver read stay out
+        assert packed.pendingRequests == 3 && retries.isEmpty();
+        crowdedReads.configure(settings("calendars", sixRows, "days", 7));
+        int reads = 0;
+        while (!packed.haCalls.isEmpty() && reads < 50) {
+            String calendar = packed.haCalls.keySet().iterator().next();
+            reads++;
+            packed.haCalls.remove(calendar).onResult(true, answer(calendar, dentist), null);
+        }
+        assert reads < 15 && packed.status.contains("busy") : reads + " reads, " + packed.status;
+        // A new settings change while the busy retry waits gets a retry of its own.
+        crowdedReads.configure(settings("calendars", sixRows, "days", 6));
+        crowdedReads.configure(settings("calendars", sixRows, "days", 5));
+        int renewed = 0;
+        while (!packed.haCalls.isEmpty() && renewed < 50) {
+            String calendar = packed.haCalls.keySet().iterator().next();
+            renewed++;
+            packed.haCalls.remove(calendar).onResult(true, answer(calendar, dentist), null);
+        }
+        assert renewed > 9 && renewed < 20 : renewed + " reads: the later change must not inherit the spent retry";
+        crowdedReads.stop();
+
+        // A busy retry dropped because the card went does not use up the retry of the next refused batch.
+        Host dropped = new Host();
+        dropped.enforceStartupBudget = true;
+        dropped.alarmSupported = true;
+        AgendaPlugin drops = kioskPlugin(retries);
+        drops.start(dropped, settings("calendars", sixRows));
+        for (int i = 0; i < 6; i++) dropped.haCalls.remove("calendar.c" + i).onResult(true, answer("calendar.c" + i, dentist), null);
+        retries.remove(0).run(); // the alarm read: it, appearance and the screensaver read stay out
+        drops.onEvent("ks.alarm.state", settings("phase", "idle"));
+        drops.onEvent("ks.screensaver.state", settings("active", true)); // the refresh trigger takes a fourth slot
+        assert dropped.haCalls.size() == 4 : dropped.haCalls.keySet();
+        drops.onEvent("ks.screensaver.state", settings("active", false));
+        for (String calendar : new ArrayList<>(dropped.haCalls.keySet())) dropped.haCalls.remove(calendar).onResult(true, answer(calendar, dentist), null);
+        assert dropped.haCalls.isEmpty() : "hidden, the queued retry is dropped";
+        drops.configure(settings("calendars", sixRows, "days", 7));
+        int againReads = 0;
+        while (!dropped.haCalls.isEmpty() && againReads < 50) {
+            String calendar = dropped.haCalls.keySet().iterator().next();
+            againReads++;
+            dropped.haCalls.remove(calendar).onResult(true, answer(calendar, dentist), null);
+        }
+        assert againReads > 4 && againReads < 15 : againReads + " reads";
+        drops.stop();
+
+        // Callbacks and retries from a stopped session do nothing in the next one on the same object.
+        Host session1 = new Host();
+        session1.alarmSupported = true;
+        session1.alarmBusy = true;
+        AgendaPlugin twice = kioskPlugin(retries);
+        twice.start(session1, family());
+        PluginHost.CommandCallback oldRead = session1.haCalls.remove("calendar.family");
+        assert retries.size() == 1;
+        twice.stop();
+        Host session2 = new Host();
+        session2.alarmSupported = true;
+        twice.start(session2, family());
+        PluginHost.CommandCallback ownAlarm = session2.alarmRead;
+        session1.alarmBusy = false;
+        retries.remove(0).run();
+        assert session1.alarmRead == null && retries.isEmpty() : "session 1's alarm retry stays quiet";
+        oldRead.onResult(true, answer("calendar.family", dentist), null);
+        twice.configure(settings("calendars", Collections.singletonList(settings("calendar", "calendar.family")), "days", 5));
+        assert session2.haCalls.size() == 1 : "a late session 1 answer must not count against session 2's reads";
+        session2.pendingRead.onResult(true, true, null);
+        session2.haCalls.remove("calendar.family").onResult(true, answer("calendar.family", dentist), null);
+        session2.haCalls.remove("calendar.family").onResult(true, answer("calendar.family", dentist), null);
+        assert session2.calls.isEmpty() && session2.status.equals("Waiting for Kiosk Satellite to report its alarm state.") : session2.status;
+        ownAlarm.onResult(true, settings("phase", "idle"), null);
+        assert !session2.calls.isEmpty() : "session 2's own alarm answer shows the card";
+        twice.stop();
+        Host first1 = new Host();
+        first1.alarmSupported = true;
+        twice.start(first1, family());
+        PluginHost.CommandCallback firstAlarm = first1.alarmRead;
+        twice.stop();
+        Host second1 = new Host();
+        second1.alarmSupported = true;
+        twice.start(second1, family());
+        firstAlarm.onResult(true, settings("phase", "idle"), null);
+        second1.pendingRead.onResult(true, true, null);
+        second1.haCalls.remove("calendar.family").onResult(true, answer("calendar.family", dentist), null);
+        assert second1.calls.isEmpty() : "session 1's alarm answer cannot clear session 2's wait";
+        twice.stop();
+
+        // A busy subscribe tries again later; turned off in between, the retry does nothing.
+        Host offAgain = new Host();
+        offAgain.calendarsBusy = 1;
+        AgendaPlugin toggled = kioskPlugin(retries);
+        toggled.start(offAgain, fromKiosk());
+        assert retries.size() == 1 : "a busy subscribe is tried again";
+        toggled.configure(family());
+        retries.remove(0).run();
+        assert !offAgain.subscriptions.contains("calendars.state") && offAgain.commands.isEmpty() && retries.isEmpty();
+        toggled.stop();
+        // Busy, then unknown on the retry: the rows, read and reported then.
+        Host mixed = new Host();
+        mixed.calendarsBusy = 1;
+        AgendaPlugin fallback = kioskPlugin(retries);
+        fallback.start(mixed, fromKiosk(settings("calendar", "calendar.family")));
+        assert mixed.haCalls.isEmpty();
+        mixed.noCalendars = true;
+        retries.remove(0).run();
+        assert mixed.haCalls.keySet().equals(Collections.singleton("calendar.family")) && mixed.status.startsWith("The kiosk's calendars need") : mixed.status;
+        fallback.stop();
+        // A busy user.state subscribe tries again.
+        Host userLater = new Host();
+        userLater.userBusy = 1;
+        AgendaPlugin profiles = kioskPlugin(retries);
+        profiles.start(userLater, fromKiosk());
+        assert userLater.subscriptions.contains("calendars.state") && !userLater.subscriptions.contains("user.state") && retries.size() == 1;
+        retries.remove(0).run();
+        assert userLater.subscriptions.contains("user.state") && retries.isEmpty();
+        profiles.stop();
+        // A calendars.state event while that retry waits does not cancel it.
+        Host userEvent = new Host();
+        userEvent.userBusy = 1;
+        AgendaPlugin profilesEvent = kioskPlugin(retries);
+        profilesEvent.start(userEvent, fromKiosk());
+        profilesEvent.onEvent("ks.calendars.state", chips(chip("calendar.a", "Alice", "#FF0000", false)));
+        assert retries.size() == 1;
+        retries.remove(0).run();
+        assert userEvent.subscriptions.contains("user.state") : "the user.state retry outlives a calendars.state event";
+        profilesEvent.stop();
+
+        // A busy subscribe tries again later.
+        Host crowded = new Host();
+        crowded.calendarsBusy = 1;
+        AgendaPlugin waiting = kioskPlugin(retries);
+        waiting.start(crowded, fromKiosk());
+        assert !crowded.subscriptions.contains("calendars.state") && crowded.commands.isEmpty() && retries.size() == 1;
+        retries.remove(0).run();
+        assert crowded.subscriptions.contains("calendars.state") && crowded.commands.equals(Collections.singletonList("getCalendars {}"));
+        waiting.stop();
+
+        // KS 2026.12.16 and older: the rows, with a note. KS up to 2026.12.27 has no user.state, which is fine.
+        Host old = new Host();
+        old.noCalendars = true;
+        AgendaPlugin legacy = kioskPlugin(retries);
+        legacy.start(old, fromKiosk(settings("calendar", "calendar.family")));
+        assert old.commands.isEmpty() && old.haCalls.keySet().equals(Collections.singleton("calendar.family")) && retries.isEmpty();
+        assert old.status.startsWith("The kiosk's calendars need Kiosk Satellite after 2026.12.16; showing the calendars chosen below. Reading calendars.") : old.status;
+        legacy.stop();
+        Host noUser = new Host();
+        noUser.noUser = true;
+        AgendaPlugin noProfiles = kioskPlugin(retries);
+        noProfiles.start(noUser, fromKiosk());
+        assert noUser.subscriptions.contains("calendars.state") && !noUser.subscriptions.contains("user.state") && noUser.commands.size() == 1;
+        noProfiles.stop();
     }
 
 }

@@ -38,6 +38,8 @@ If this plugin is useful to you, you can support its development here:
 
 **Kiosk Satellite 2026.11.1 or later.** Native overlays arrived in 2026.10.13, list settings and `visibleWhen` in 2026.10.23, plugin calls to Home Assistant in 2026.10.25, plugin choices in list rows, which the Calendar picker uses, in 2026.10.35, and the Clock screensaver's Night colors for plugins (`screensaver.appearance`) in 2026.11.1. From 2026.10.36 the picker also shows a hint before the calendars are listed. KS 2026.10.32 added a built-in **Up next** screensaver widget that covers the rest of today. This plugin adds the coming days.
 
+**The kiosk's calendars need a Kiosk Satellite release after 2026.12.16** (`getCalendars` and `calendars.state`), and following a profile switch at once needs one after 2026.12.27 (`user.state`). On older releases **Calendars from: The kiosk's calendars** shows the calendars chosen below, and the status says so.
+
 **Hiding during Now Playing needs Kiosk Satellite 2026.11.10 or later.** That release added the `nowPlaying` appearance field. Earlier versions keep showing the agenda over the player. The minimum KS version remains 2026.11.1.
 
 ## Tested devices
@@ -55,6 +57,7 @@ adb shell 'getprop ro.product.device; getprop ro.build.version.release; getprop 
 ## How it works
 
 - **The plugin reads the calendars itself.** It runs `calendar.get_events` for each calendar in **Calendars**, one call per calendar, through Kiosk Satellite's own Home Assistant connection (the `ha` capability). It needs no token and no helper sensor. It reads at start, when the calendar list or **Days ahead** changes, and when the card appears with the screensaver or **Show preview**. While the screensaver or preview shows, it also reads every 10 minutes on a Home Assistant `time_pattern` trigger, since plugins have no timer of their own. It unsubscribes once both have ended, so an idle kiosk makes no calls beyond the reads at start and on settings changes.
+- **Or it follows the kiosk's calendars.** With **Calendars from** set to **The kiosk's calendars**, the plugin reads the calendars under KS's **Settings > Calendar** (`getCalendars`) and follows them (`calendars.state`): their order, chip names and colors, leaving out a calendar its chip hides and, while another profile or Guest is active, a personal calendar kept private under **Settings > Users & Roles**. It takes the first 6. It reads no calendar until KS answers, so the calendars chosen below never show first. A calendar that leaves, or a chip that hides one, takes its events off the card at once; only a new calendar is read again, and a color or name change just redraws. A profile switch reads the list again (`user.state`). If KS's answer fails or times out, the plugin tries again, waiting 1 s, then 2, 4 and up to 30 s. With no calendars to show, the card hides.
 - **One calendar's limits stay its own.** KS caps each answer at 32 KB. A calendar whose events (descriptions included) go over shows an error in the plugin's status naming that calendar, and the others still show.
 - **Auto-refresh needs an admin Home Assistant user.** Home Assistant only lets admin users subscribe to triggers. If Kiosk Satellite signs in as a non-admin user, the plugin's status says "Auto-refresh stopped", and the card updates only when the screensaver or preview starts or a calendar setting changes.
 - **It shows one native overlay** while the screensaver runs and hides it when the screensaver ends.
@@ -76,7 +79,8 @@ All-day events come first. An overnight or multi-day event appears once, under t
 
 | Setting | Default | Notes |
 | --- | --- | --- |
-| Calendars | None | Up to 6 calendars. The **Calendar** picker lists only your Home Assistant calendars, up to 200 by name, read while the settings page is open; **Refresh** reads them again. Each has a **Name** (after the time, e.g. "6:30 PM - 8:00 PM · Alice"), an **Icon** (before the title), a **Color**, and a **Hide events** list of title filters. An empty name or icon shows nothing |
+| Calendars from | Chosen below | **Chosen below** reads the calendars in **Calendars**. **The kiosk's calendars** follows **Settings > Calendar** instead, as under [How it works](#how-it-works). Needs a Kiosk Satellite release after 2026.12.16 |
+| Calendars | None | Up to 6 calendars. The **Calendar** picker lists only your Home Assistant calendars, up to 200 by name, read while the settings page is open; **Refresh** reads them again. Each has a **Name** (after the time, e.g. "6:30 PM - 8:00 PM · Alice"), an **Icon** (before the title), a **Color**, and a **Hide events** list of title filters. An empty name or icon shows nothing. With **The kiosk's calendars**, a row for one of them adds its name (otherwise its chip name shows), icon and **Hide events** filters; its color is not used, and a row for a calendar KS does not show is ignored |
 | Title | Family | Empty for none |
 | Days ahead | 3 | Today included |
 | Maximum events | 5 | |
@@ -101,6 +105,15 @@ All-day events come first. An overnight or multi-day event appears once, under t
 
 **Show preview** and **Hide preview** (plugin actions) display the card without the screensaver, for placing it.
 
+With **The kiosk's calendars**, the plugin's status says:
+
+| Status | Meaning |
+| --- | --- |
+| Reading the kiosk's calendars… | Waiting for KS's answer. Nothing shows yet |
+| 4 events from 3 calendars from Kiosk Satellite | Read and following KS. "6 of 8 calendars" when KS shows more than 6 |
+| Kiosk Satellite shows no calendars | Every calendar is off or hidden by its chip, or none is set up. The card hides |
+| The kiosk's calendars need Kiosk Satellite after 2026.12.16; showing the calendars chosen below | An older KS. The rows under **Calendars** show instead |
+
 ### Hide selected events
 
 Open a calendar under **Calendars**, then **Hide events > Add filter**. Add up to 16 rules per calendar. An event is hidden when **any** rule matches its title; other calendars keep their own rules. Existing calendars have no filters until you add them.
@@ -122,7 +135,7 @@ Filters apply to the screensaver and preview, before **Maximum events**, so hidd
 
 ## Data and privacy
 
-The plugin reads the alarm phase locally from KS. It uses the existing KS connection and account for Home Assistant. While its settings page is open, it renders one template that lists your calendar entities for the Calendar picker. It sends `calendar.get_events` for the calendars you list and, while the screensaver or preview shows, one `time_pattern` trigger subscription for the 10-minute refresh. It makes no network connections of its own, stores nothing outside Kiosk Satellite's plugin settings, and sends no data anywhere else.
+The plugin reads the alarm phase locally from KS, and with **The kiosk's calendars** the calendar list under **Settings > Calendar** and when the active profile changes (the `host.read` capability). It keeps none of it beyond memory. It uses the existing KS connection and account for Home Assistant. While its settings page is open, it renders one template that lists your calendar entities for the Calendar picker. It sends `calendar.get_events` for the calendars you list and, while the screensaver or preview shows, one `time_pattern` trigger subscription for the 10-minute refresh. It makes no network connections of its own, stores nothing outside Kiosk Satellite's plugin settings, and sends no data anywhere else.
 
 **Hide events only affects this plugin's card and preview.** Home Assistant still sends the full calendar answers, which stay in memory so changing a filter can restore events. Filters do not reduce KS's 32 KB answer limit. Kiosk Satellite's own calendar, including the calendar opened by **When tapped**, and other dashboards can still show those events.
 
@@ -167,4 +180,4 @@ For testing a local build, install `dist/screensaver-agenda-<version>.zip` with 
 
 Releases are built by GitHub Actions: publishing a GitHub release tagged `vX.Y.Z` runs `.github/workflows/build.yml`, which tests, builds and attaches the manifest, ZIP and checksum. The tag sets the version.
 
-`sdk/` and `tools/` come from the official [kiosk-satellite-plugins](https://github.com/jxlarrea/kiosk-satellite-plugins) repository (Apache-2.0), last refreshed 2026-12-06. `tools/community_plugins.py` adds one change: it checks each DEX file's declared size and reads at most the 4 MB limit, so a small compressed JAR cannot expand in memory before it is refused, and it refuses a forged size or broken data as an invalid JAR. To refresh again, copy its `sdk/` and `tools/` over these, keep that change and its test, and set the test list in `tools/test.py` back to `agenda.ks.AgendaTest`.
+`sdk/` and `tools/` come from the official [kiosk-satellite-plugins](https://github.com/jxlarrea/kiosk-satellite-plugins) repository (Apache-2.0), last refreshed 2026-12-20. `tools/community_plugins.py` adds one change: it checks each DEX file's declared size and reads at most the 4 MB limit, so a small compressed JAR cannot expand in memory before it is refused, and it refuses a forged size or broken data as an invalid JAR. To refresh again, copy its `sdk/` and `tools/` over these, keep that change and its test, and set the test list in `tools/test.py` back to `agenda.ks.AgendaTest`.

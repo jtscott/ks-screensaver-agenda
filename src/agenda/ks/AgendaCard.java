@@ -34,6 +34,8 @@ final class AgendaCard implements OverlayFactory {
 
     private final List<AgendaEvent> events;
     private final AgendaSettings settings;
+    /** The calendars shown, each with its color, name, icon and filters: the rows, or the kiosk's. Read by the tests. */
+    final Map<String, AgendaSettings.Style> calendars;
     /** Shown when nothing is left in Days ahead, or null to hide the card then. */
     final String emptyMessage;
     /** The span the answers were read for; the message shows only while it holds the window shown. */
@@ -44,9 +46,10 @@ final class AgendaCard implements OverlayFactory {
     /** Runs on a tap on the card, or null when taps go through to wake the kiosk. */
     final Runnable onTap;
 
-    AgendaCard(List<AgendaEvent> events, AgendaSettings settings, String emptyMessage, Agenda.Window covered, int[] night, Runnable onTap) {
+    AgendaCard(List<AgendaEvent> events, AgendaSettings settings, Map<String, AgendaSettings.Style> calendars, String emptyMessage, Agenda.Window covered, int[] night, Runnable onTap) {
         this.events = events;
         this.settings = settings;
+        this.calendars = calendars;
         this.emptyMessage = emptyMessage;
         this.covered = covered;
         this.night = night;
@@ -54,7 +57,7 @@ final class AgendaCard implements OverlayFactory {
     }
 
     @Override public View create(Context context, KsTheme theme) {
-        Card card = new Card(context, theme, events, settings, emptyMessage, covered, night);
+        Card card = new Card(context, theme, events, settings, calendars, emptyMessage, covered, night);
         if (onTap != null) card.setOnClickListener(v -> onTap.run());
         return card;
     }
@@ -68,6 +71,7 @@ final class AgendaCard implements OverlayFactory {
         private final KsTheme theme;
         private final List<AgendaEvent> events;
         private final AgendaSettings settings;
+        private final Map<String, AgendaSettings.Style> calendars;
         private final String emptyMessage;
         private final Agenda.Window covered;
         private final float k;
@@ -87,12 +91,13 @@ final class AgendaCard implements OverlayFactory {
             }
         };
 
-        Card(Context context, KsTheme theme, List<AgendaEvent> events, AgendaSettings settings, String emptyMessage, Agenda.Window covered,
+        Card(Context context, KsTheme theme, List<AgendaEvent> events, AgendaSettings settings, Map<String, AgendaSettings.Style> calendars, String emptyMessage, Agenda.Window covered,
                 int[] night) {
             super(context);
             this.theme = theme;
             this.events = events;
             this.settings = settings;
+            this.calendars = calendars;
             this.emptyMessage = emptyMessage;
             this.covered = covered;
             this.k = settings.scale / 100f;
@@ -100,7 +105,7 @@ final class AgendaCard implements OverlayFactory {
             muted = (ink & 0x00FFFFFF) | 0xBF000000;
             nightAccent = night == null ? null : night[0];
             int glassColor = night == null ? 0xFF000000 : night[1];
-            for (Map.Entry<String, AgendaSettings.Style> calendar : settings.calendars.entrySet()) colors.put(calendar.getKey(), parseColor(calendar.getValue().color));
+            for (Map.Entry<String, AgendaSettings.Style> calendar : calendars.entrySet()) colors.put(calendar.getKey(), parseColor(calendar.getValue().color));
             setOrientation(VERTICAL);
             if (settings.opacity > 0) {
                 GradientDrawable glass = new GradientDrawable();
@@ -246,7 +251,7 @@ final class AgendaCard implements OverlayFactory {
 
         private LinearLayout item(Agenda.Item item) {
             LinearLayout text = new Column();
-            AgendaSettings.Style style = settings.calendars.get(item.calendar);
+            AgendaSettings.Style style = calendars.get(item.calendar);
             TextView title = label(item.title, settings.eventSize, 500, ink);
             title.setMaxLines(settings.titleLines);
             title.setEllipsize(TextUtils.TruncateAt.END);

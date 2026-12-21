@@ -3,7 +3,7 @@
   "apiVersion": 1,
   "id": "screensaver-agenda",
   "name": "Screensaver Agenda",
-  "version": "2.7.4",
+  "version": "2.8.0",
   "minAndroidSdk": 26,
   "minAppVersion": "2026.11.1",
   "entryClass": "agenda.ks.AgendaPlugin",
@@ -36,6 +36,18 @@
   ],
   "settings": [
     {
+      "key": "source",
+      "type": "select",
+      "title": "Calendars from",
+      "default": "Chosen below",
+      "options": [
+        "Chosen below",
+        "The kiosk's calendars"
+      ],
+      "group": "Calendar",
+      "description": "Chosen below reads the calendars in the list. The kiosk's calendars follows Settings > Calendar instead: its calendars in its order, with their chip names and colors, leaving out any a chip hides and a private calendar while another profile is active. It takes the first 6 and needs a Kiosk Satellite release after 2026.12.16; older releases show the calendars chosen below. With none to show, the card hides."
+    },
+    {
       "key": "calendars",
       "type": "list",
       "title": "Calendars",
@@ -48,7 +60,7 @@
         "icon": "icon"
       },
       "default": [],
-      "description": "The calendars to show, each with its own name, icon, accent color and Hide events filters. Up to 6.",
+      "description": "The calendars to show, each with its own name, icon, accent color and Hide events filters. Up to 6. With Calendars from set to the kiosk's calendars, a row for one of them adds only its name, icon and Hide events filters; its color is not used, and a row for any other calendar is ignored.",
       "fields": [
         {
           "key": "calendar",
@@ -86,14 +98,21 @@
           "addTitle": "Add filter",
           "default": [],
           "maxItems": 16,
-          "row": { "title": "text", "subtitle": "mode" },
+          "row": {
+            "title": "text",
+            "subtitle": "mode"
+          },
           "description": "Hide events from this calendar when any rule matches their title, including in preview. Matches ignore case. Blank rules do nothing. Up to 16 filters.",
           "fields": [
             {
               "key": "mode",
               "type": "select",
               "title": "Match",
-              "options": ["Prefix", "Suffix", "Contains"],
+              "options": [
+                "Prefix",
+                "Suffix",
+                "Contains"
+              ],
               "default": "Prefix",
               "description": "Prefix matches the start; Suffix matches the end. Contains finds text or a tag anywhere, such as [private] or 🔒."
             },

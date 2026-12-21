@@ -8,6 +8,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.regex.Pattern;
 import me.jxl.kiosk.plugins.OverlaySpec;
 
@@ -40,6 +41,14 @@ final class AgendaSettings {
             }
             return false;
         }
+
+        @Override public boolean equals(Object other) {
+            if (!(other instanceof Style)) return false;
+            Style o = (Style) other;
+            return color.equals(o.color) && name.equals(o.name) && icon.equals(o.icon) && filters.equals(o.filters);
+        }
+
+        @Override public int hashCode() { return Objects.hash(color, name, icon, filters); }
     }
 
     /** Literal markers, not regular expressions: brackets, punctuation and emoji need no escaping. */
@@ -56,6 +65,12 @@ final class AgendaSettings {
         boolean matches(String title) {
             return pattern.matcher(title).find();
         }
+
+        @Override public boolean equals(Object other) {
+            return other instanceof Filter && pattern.pattern().equals(((Filter) other).pattern.pattern());
+        }
+
+        @Override public int hashCode() { return pattern.pattern().hashCode(); }
     }
 
     private static String matchingText(String text) {
@@ -80,6 +95,8 @@ final class AgendaSettings {
 
     /** Each calendar's entity and style, in list order. */
     final Map<String, Style> calendars;
+    /** Calendars from "The kiosk's calendars": Settings > Calendar decides which show, and the rows only add to them. */
+    final boolean kioskCalendars;
     final String title;
     final int days;
     final int maxEvents;
@@ -114,6 +131,7 @@ final class AgendaSettings {
     private AgendaSettings(Map<String, Object> values) {
         this.values = new HashMap<>(values);
         calendars = calendars(values.get("calendars"));
+        kioskCalendars = "The kiosk's calendars".equals(values.get("source"));
         title = string(values.get("title"), "Family");
         days = number(values.get("days"), 3, 1, 7);
         maxEvents = number(values.get("maxEvents"), 5, 1, 10);

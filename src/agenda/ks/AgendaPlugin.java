@@ -41,6 +41,10 @@ public final class AgendaPlugin implements KioskPlugin {
     static final String APP_CHOICES = "app";
     /** A one-answer subscription, numbered per attempt: render_template is the light way to list one domain's entities. */
     static final String LIST = "calendarList";
+    /** The calendars under Settings > Calendar, for "The kiosk's calendars". */
+    static final String CALENDARS_EVENT = "calendars.state";
+    /** A profile switch can hide or show a private calendar without a calendars.state event. */
+    static final String USER_EVENT = "user.state";
     /**
      * The most bytes one character of a name can take in the event KS measures, utf8.encode(jsonEncode(...)): Dart writes
      * control characters as six-byte escapes such as \u000b, and anything else in at most four UTF-8 bytes.
@@ -58,10 +62,11 @@ public final class AgendaPlugin implements KioskPlugin {
         + "{%- set ns.rows = ns.rows + [[s.entity_id, name]] -%}{%- set ns.size = ns.size + cost -%}{%- endif -%}"
         + "{%- endfor -%}{{ [ns.rows, states.calendar | count] }}";
 
-    private PluginHost host;
+    /** Volatile, with settings, for the retries, which check them on the main thread. */
+    private volatile PluginHost host;
     /** Volatile for the hold's retry, which checks it on the main thread; everything else runs on KS's plugin worker. */
     private volatile boolean alive;
-    private AgendaSettings settings;
+    private volatile AgendaSettings settings;
     private volatile int saverRevision;
     private int appearanceRevision;
     private volatile boolean awaitingAlarm;
@@ -99,6 +104,8 @@ public final class AgendaPlugin implements KioskPlugin {
     private String refreshError;
     /** get_events calls still out. KS answers each within 25 seconds, with a timeout at worst. */
     private int pending;
+    /** The queued fetchAgain is the one retry of a batch KS turned partly away. */
+    private boolean busyRetry;
     /** A read was asked for while calls were out, so one runs when they are all back. */
     private boolean fetchAgain;
     /** That read came from start or a settings change, so it runs even if the card is hidden by then. */
@@ -108,6 +115,19 @@ public final class AgendaPlugin implements KioskPlugin {
     /** The span each calendar's latest answer was read for, so the empty message knows what it covers. */
     private final Map<String, Agenda.Window> readWindows = new HashMap<>();
     private final Map<String, String> errors = new LinkedHashMap<>();
+    /** The kiosk's shown calendars as {entity, name, color}, hidden chips left out, in KS order; null until KS answers. */
+    private volatile List<String[]> kiosk;
+    /** Bumped by each calendars.state, profile switch and source change, so an older getCalendars answer is ignored. */
+    private volatile int kioskRevision;
+    /** Subscribed to calendars.state. Turned off, or not yet subscribed, no read runs. */
+    private volatile boolean kioskWatching;
+    /** KS 2026.12.16 and older know no calendars.state: the rows stand in. */
+    private volatile boolean kioskUnsupported;
+    /** How many calendars the kiosk shows, before the cap of MAX_CALENDARS. */
+    private int kioskTotal;
+    /** Bumped by start, stop and turning the source off, not by events, so a subscribe retry outlives calendars.state. */
+    private int kioskWatchGeneration;
+    private Map<String, AgendaSettings.Style> shownCalendars;
     private List<AgendaEvent> events = Collections.emptyList();
     private boolean shown;
     private List<AgendaEvent> shownEvents;
@@ -123,11 +143,55 @@ public final class AgendaPlugin implements KioskPlugin {
         void run(Runnable task, long millis);
     }
 
-    @Override public void start(PluginHost host, Map<String, Object> values) {
+    @Override public synchronized void start(PluginHost host, Map<String, Object> values) {
         this.host = host;
         alive = true;
         settings = AgendaSettings.parse(values);
+        // A restart on the same object starts from nothing, so nothing from the last session shows before its reads.
+        saverRevision++;
+        appearanceRevision++;
+        awaitingAlarm = false;
+        alarmActive = false;
+        night = null;
+        shownNight = null;
+        cleared = false;
+        held = false;
+        viewed = false;
+        saverActive = null;
+        previewing = false;
+        noHomeAssistant = false;
+        visible = false;
+        following = false;
+        subscribeAttempt++;
+        appAttempt++;
+        appListing = false;
+        appRun = null;
+        listKey = null;
+        listRun = null;
+        refreshError = null;
+        pending = 0;
+        fetchAgain = false;
+        fetchAgainRequired = false;
+        busyRetry = false;
+        fetched.clear();
+        readWindows.clear();
+        errors.clear();
+        events = Collections.emptyList();
+        shown = false;
+        shownEvents = null;
+        shownSettings = null;
+        shownEmpty = null;
+        shownCovered = null;
+        kiosk = null;
+        kioskRevision++;
+        kioskWatching = false;
+        kioskUnsupported = false;
+        kioskTotal = 0;
+        shownCalendars = null;
         host.subscribe(SAVER_EVENT);
+        // Before the first fetch, so KS too old for it reads the rows there; calendars() is empty until the answer.
+        kioskWatchGeneration++;
+        watchKiosk(host, 1, kioskWatchGeneration, false, false);
         try {
             host.subscribe("alarm.state");
             awaitingAlarm = true;
@@ -137,10 +201,10 @@ public final class AgendaPlugin implements KioskPlugin {
         try {
             host.subscribe(APPEARANCE_EVENT);
             final int seen = appearanceRevision;
-            host.executeCommand("getScreensaverAppearance", Collections.<String, Object>emptyMap(), (ok, data, error) -> {
+            host.executeCommand("getScreensaverAppearance", Collections.<String, Object>emptyMap(), on(host, (ok, data, error) -> {
                 if (!alive || seen != appearanceRevision || !ok || !(data instanceof Map)) return;
                 appearance((Map<?, ?>) data);
-            });
+            }));
         } catch (IllegalArgumentException olderHost) {
             // KS 2026.10.39 and older ignore minAppVersion and know no such event: the card keeps its own colors.
         }
@@ -148,24 +212,186 @@ public final class AgendaPlugin implements KioskPlugin {
         fetch(true);
         // Six calendar reads and two KS commands can already occupy all eight slots.
         readAlarm(host, 1);
+        // Last: the six reads its answer starts need the slots the reads above free.
+        readKiosk(host, 1, kioskRevision, false);
         refresh();
     }
 
     private void readAlarm(final PluginHost host, final int delaySeconds) {
         if (!alive || !awaitingAlarm) return;
         try {
-            host.executeCommand("getAlarmState", Collections.<String, Object>emptyMap(), (ok, data, error) -> {
+            host.executeCommand("getAlarmState", Collections.<String, Object>emptyMap(), on(host, (ok, data, error) -> {
                 if (!alive || !awaitingAlarm) return; // An event already supplied a newer phase.
                 if (ok && data instanceof Map && alarm(((Map<?, ?>) data).get("phase"))) return;
                 retryAlarm(host, delaySeconds);
-            });
+            }));
         } catch (IllegalStateException busy) {
             retryAlarm(host, delaySeconds);
         }
     }
 
     private void retryAlarm(PluginHost host, int delaySeconds) {
-        later.run(() -> readAlarm(host, Math.min(30, delaySeconds * 2)), delaySeconds * 1000L);
+        after(host, () -> readAlarm(host, Math.min(30, delaySeconds * 2)), delaySeconds * 1000L);
+    }
+
+    /** A KS callback, run under the lock the main-thread retries take, and dropped once its session has ended. */
+    private PluginHost.CommandCallback on(final PluginHost sent, final PluginHost.CommandCallback callback) {
+        return (ok, data, error) -> {
+            synchronized (this) {
+                if (alive && sent == host) callback.onResult(ok, data, error);
+            }
+        };
+    }
+
+    /**
+     * Runs a retry later on the main thread, under the same lock as KS's worker calls into the plugin, and only while
+     * the session it was made for lasts. The host calls inside never block. A throw there would end KS.
+     */
+    private void after(final PluginHost sent, final Runnable task, long millis) {
+        later.run(() -> {
+            synchronized (this) {
+                if (!alive || sent != host) return;
+                try {
+                    task.run();
+                } catch (RuntimeException gone) {
+                    // Revoked or over KS's limits in between: this retry does nothing.
+                }
+            }
+        }, millis);
+    }
+
+    /**
+     * Subscribes calendars.state and user.state while the source is the kiosk's calendars, then reads getCalendars if
+     * read is set; start reads last, after its other reads, so the calendar reads that follow the answer have room.
+     * Each try carries the revision it was made for, so one from before a source change or restart does nothing.
+     */
+    private void watchKiosk(final PluginHost host, final int delaySeconds, final int generation, final boolean read, final boolean retry) {
+        if (!watching(host, generation) || !settings.kioskCalendars || kioskWatching || kioskUnsupported) return;
+        try {
+            host.subscribe(CALENDARS_EVENT);
+        } catch (IllegalArgumentException olderHost) {
+            // KS 2026.12.16 and older: the rows. Start and settings changes read them next; a retry reads them now,
+            // on the main thread but under the lock, as there is no way back onto the worker.
+            kioskUnsupported = true;
+            if (retry) fetch(true);
+            return;
+        } catch (IllegalStateException busy) {
+            after(host, () -> watchKiosk(host, Math.min(30, delaySeconds * 2), generation, true, true), delaySeconds * 1000L);
+            return;
+        }
+        // Under the lock, so no unwatch can come between the subscribe and this.
+        kioskWatching = true;
+        watchUser(host, 1, generation);
+        if (read) readKiosk(host, 1, kioskRevision, false);
+    }
+
+    private boolean watching(PluginHost host, int generation) {
+        return alive && host == this.host && generation == kioskWatchGeneration;
+    }
+
+    private boolean current(PluginHost host, int revision) {
+        return alive && host == this.host && revision == kioskRevision;
+    }
+
+    private void watchUser(final PluginHost host, final int delaySeconds, final int generation) {
+        if (!watching(host, generation) || !kioskWatching) return;
+        try {
+            host.subscribe(USER_EVENT);
+        } catch (IllegalArgumentException olderHost) {
+            // KS 2026.12.27 and older: a profile switch shows up at the next calendars.state.
+        } catch (IllegalStateException busy) {
+            after(host, () -> watchUser(host, Math.min(30, delaySeconds * 2), generation), delaySeconds * 1000L);
+        }
+    }
+
+    /** switched: a profile switch asked for it, so a failure must not leave the last profile's calendars up. */
+    private void readKiosk(final PluginHost host, final int delaySeconds, final int revision, final boolean switched) {
+        if (!current(host, revision) || !kioskWatching) return;
+        try {
+            host.executeCommand("getCalendars", Collections.<String, Object>emptyMap(), on(host, (ok, data, error) -> {
+                if (revision != kioskRevision) return; // an event, a profile switch or a source change came since
+                if (ok && data instanceof Map && kioskList(((Map<?, ?>) data).get("calendars"))) return;
+                // A timeout or failure: KS that knows the event knows the read, so this never means unsupported.
+                failedKiosk(host, delaySeconds, revision, switched);
+            }));
+        } catch (IllegalStateException busy) {
+            failedKiosk(host, delaySeconds, revision, switched);
+        }
+    }
+
+    private void failedKiosk(PluginHost host, int delaySeconds, int revision, boolean switched) {
+        if (switched && kiosk != null) {
+            kiosk = null;
+            kioskTotal = 0;
+            merge();
+            refresh();
+        }
+        after(host, () -> readKiosk(host, Math.min(30, delaySeconds * 2), revision, false), delaySeconds * 1000L);
+    }
+
+    /** Turning the source off: KS stops sending, and the next turn on starts from nothing. */
+    private void unwatchKiosk() {
+        kioskRevision++;
+        kioskWatchGeneration++;
+        kiosk = null;
+        kioskTotal = 0;
+        if (!kioskWatching) return;
+        kioskWatching = false;
+        try {
+            host.unsubscribe(CALENDARS_EVENT);
+            host.unsubscribe(USER_EVENT);
+        } catch (RuntimeException gone) {
+            // Nothing left to stop.
+        }
+    }
+
+    /**
+     * Takes getCalendars' or calendars.state's list. Events from calendars that left go at once, even with reads out,
+     * so a hidden chip or a private calendar never stays on the card; only a new calendar reads. False if not a list.
+     */
+    private boolean kioskList(Object raw) {
+        if (!(raw instanceof List)) return false;
+        List<String[]> next = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (Object item : (List<?>) raw) {
+            if (!(item instanceof Map)) continue;
+            Map<?, ?> c = (Map<?, ?>) item;
+            Object entity = c.get("entity"), name = c.get("name"), color = c.get("color");
+            if (!(entity instanceof String) || !((String) entity).startsWith("calendar.") || Boolean.TRUE.equals(c.get("hidden"))
+                || !seen.add((String) entity)) continue;
+            next.add(new String[] {(String) entity, name instanceof String ? ((String) name).trim() : "",
+                color instanceof String ? (String) color : AgendaSettings.DEFAULT_COLOR});
+        }
+        Set<String> before = new HashSet<>(calendars().keySet());
+        kiosk = next;
+        kioskTotal = next.size();
+        Set<String> now = calendars().keySet();
+        fetched.keySet().retainAll(now);
+        errors.keySet().retainAll(now);
+        readWindows.keySet().retainAll(now);
+        merge();
+        refresh();
+        if (!before.containsAll(now)) fetch(true);
+        return true;
+    }
+
+    /**
+     * The calendars to read and show. From the kiosk: its shown calendars in its order, at most MAX_CALENDARS, in its
+     * colors and chip names, and none before it answers, so the rows never show then. A row for the same calendar adds
+     * its own name, its icon and its filters. Otherwise, and on KS too old for the kiosk's calendars, the rows.
+     */
+    Map<String, AgendaSettings.Style> calendars() {
+        if (!settings.kioskCalendars || kioskUnsupported) return settings.calendars;
+        List<String[]> known = kiosk;
+        if (known == null) return Collections.emptyMap();
+        Map<String, AgendaSettings.Style> out = new LinkedHashMap<>();
+        for (String[] calendar : known) {
+            if (out.size() == AgendaSettings.MAX_CALENDARS) break;
+            AgendaSettings.Style row = settings.calendars.get(calendar[0]);
+            out.put(calendar[0], new AgendaSettings.Style(calendar[2], row != null && !row.name.isEmpty() ? row.name : calendar[1],
+                row != null ? row.icon : "", row != null ? row.filters : Collections.<AgendaSettings.Filter>emptyList()));
+        }
+        return Collections.unmodifiableMap(out);
     }
 
     private boolean alarm(Object phase) {
@@ -207,7 +433,7 @@ public final class AgendaPlugin implements KioskPlugin {
      */
     private void ask(final PluginHost host, final int revision, final int attempt) {
         try {
-            host.executeCommand("isScreensaverActive", Collections.<String, Object>emptyMap(), (ok, data, error) -> {
+            host.executeCommand("isScreensaverActive", Collections.<String, Object>emptyMap(), on(host, (ok, data, error) -> {
                 // A new event or confirmation supersedes this read.
                 if (!alive || revision != saverRevision) return;
                 if (!ok || !(data instanceof Boolean)) {
@@ -217,15 +443,15 @@ public final class AgendaPlugin implements KioskPlugin {
                 saverActive = Boolean.TRUE.equals(data);
                 held = false;
                 refresh();
-            });
+            }));
         } catch (IllegalStateException busy) {
             retrySaver(host, revision, attempt);
         }
     }
 
     private void retrySaver(PluginHost host, int revision, int attempt) {
-        if (attempt < 40) later.run(() -> {
-            if (alive && revision == saverRevision) ask(host, revision, attempt + 1);
+        if (attempt < 40) after(host, () -> {
+            if (revision == saverRevision) ask(host, revision, attempt + 1);
         }, 1_000);
     }
 
@@ -242,27 +468,36 @@ public final class AgendaPlugin implements KioskPlugin {
         return new int[] {(int) ((Number) text).longValue(), behind == null ? 0xFF000000 : (int) ((Number) behind).longValue()};
     }
 
-    @Override public void configure(Map<String, Object> values) {
+    @Override public synchronized void configure(Map<String, Object> values) {
         AgendaSettings next = AgendaSettings.parse(values);
-        // Names, icons, colors and filters only redraw; different calendars or days read again.
-        boolean refetch = !next.calendars.keySet().equals(settings.calendars.keySet()) || next.days != settings.days;
+        Set<String> before = calendars().keySet();
+        boolean wasKiosk = settings.kioskCalendars;
+        int days = settings.days;
         settings = next;
-        fetched.keySet().retainAll(next.calendars.keySet());
-        errors.keySet().retainAll(next.calendars.keySet());
-        readWindows.keySet().retainAll(next.calendars.keySet());
+        if (wasKiosk && !next.kioskCalendars) unwatchKiosk();
+        else if (!wasKiosk && next.kioskCalendars) {
+            unwatchKiosk(); // a read from before the last turn off must not count
+            watchKiosk(host, 1, kioskWatchGeneration, true, false);
+        }
+        Set<String> now = calendars().keySet();
+        // Names, icons, colors and filters only redraw; different calendars or days read again.
+        boolean refetch = !now.equals(before) || next.days != days;
+        fetched.keySet().retainAll(now);
+        errors.keySet().retainAll(now);
+        readWindows.keySet().retainAll(now);
         merge();
         if (refetch) fetch(true);
         refresh();
     }
 
-    @Override public void execute(String command, Map<String, Object> arguments) {
+    @Override public synchronized void execute(String command, Map<String, Object> arguments) {
         if ("preview".equals(command)) previewing = true;
         else if ("endPreview".equals(command)) previewing = false;
         else throw new IllegalArgumentException("Unknown command " + command);
         refresh();
     }
 
-    @Override public void onEvent(String event, Map<String, Object> payload) {
+    @Override public synchronized void onEvent(String event, Map<String, Object> payload) {
         if (event.equals("ks." + SAVER_EVENT)) {
             saverRevision++;
             saverActive = Boolean.TRUE.equals(payload.get("active"));
@@ -273,6 +508,20 @@ public final class AgendaPlugin implements KioskPlugin {
             appearance(payload);
         } else if (event.equals("ks.alarm.state")) {
             alarm(payload.get("phase"));
+        } else if (event.equals("ks." + CALENDARS_EVENT)) {
+            if (!kioskWatching) return; // sent before the source was turned off
+            Object calendars = payload.get("calendars");
+            if (calendars instanceof List) {
+                kioskRevision++;
+                kioskList(calendars);
+            } else {
+                readKiosk(host, 1, kioskRevision, false); // a payload this cannot read: ask instead
+            }
+        } else if (event.equals("ks." + USER_EVENT)) {
+            // A private calendar comes or goes with the profile, and calendars.state may not say so.
+            if (!kioskWatching) return;
+            kioskRevision++;
+            readKiosk(host, 1, kioskRevision, true);
         } else if (event.equals("ks.ha.subscription." + REFRESH)) {
             Object type = payload.get("type");
             if ("ended".equals(type)) {
@@ -337,9 +586,9 @@ public final class AgendaPlugin implements KioskPlugin {
         final String key = LIST + ++listAttempt;
         listKey = key;
         try {
-            host.haSubscribe(key, message, (ok, data, error) -> {
-                if (alive && !ok && key.equals(listKey)) listed("error", "Home Assistant could not list the calendars: " + error);
-            });
+            host.haSubscribe(key, message, on(host, (ok, data, error) -> {
+                if (!ok && key.equals(listKey)) listed("error", "Home Assistant could not list the calendars: " + error);
+            }));
         } catch (IllegalStateException busy) {
             listKey = null;
             listed("error", "Kiosk Satellite is busy. Press Refresh to try again.");
@@ -398,10 +647,11 @@ public final class AgendaPlugin implements KioskPlugin {
         return out;
     }
 
-    @Override public void stop() {
+    @Override public synchronized void stop() {
         // KS revokes the host, its subscriptions and the overlay before calling stop.
         alive = false;
         host = null;
+        kioskWatchGeneration++;
     }
 
     /**
@@ -434,11 +684,11 @@ public final class AgendaPlugin implements KioskPlugin {
         final int attempt = ++subscribeAttempt;
         try {
             // HA only lets admin users subscribe to triggers, so a refusal must show, not hide.
-            host.haSubscribe(REFRESH, message, (ok, data, error) -> {
-                if (!alive || attempt != subscribeAttempt) return;
+            host.haSubscribe(REFRESH, message, on(host, (ok, data, error) -> {
+                if (attempt != subscribeAttempt) return;
                 refreshError = ok ? null : error;
                 report();
-            });
+            }));
             following = true;
         } catch (IllegalStateException busy) {
             // Over KS's shared limit of 8 pending requests or 20 a second. follow tries again when reads come back,
@@ -451,6 +701,12 @@ public final class AgendaPlugin implements KioskPlugin {
 
     /** One calendar.get_events per calendar, so a calendar too big for KS's 32 KB answer limit only costs itself. */
     private void fetch(boolean required) {
+        fetch(required, false);
+    }
+
+    /** retrying: this is the one retry of a batch KS turned partly away, so its own refusals wait for the next refresh. */
+    private void fetch(boolean required, boolean retrying) {
+        final PluginHost sent = host;
         if (!alive || host == null || noHomeAssistant) {
             report();
             return;
@@ -459,6 +715,7 @@ public final class AgendaPlugin implements KioskPlugin {
         if (pending > 0) {
             fetchAgain = true;
             fetchAgainRequired |= required;
+            busyRetry &= retrying; // a new request gets its own retry, not the last batch's spent one
             return;
         }
         // The end from its own date, as in Agenda.Window.covers: where daylight saving skips midnight the day starts at
@@ -468,13 +725,13 @@ public final class AgendaPlugin implements KioskPlugin {
         ZonedDateTime from = today.atStartOfDay(zone);
         ZonedDateTime to = today.plusDays(settings.days).atStartOfDay(zone);
         final Agenda.Window window = new Agenda.Window(from.toInstant(), to.toInstant());
-        for (final String calendar : settings.calendars.keySet()) {
+        boolean refused = false;
+        for (final String calendar : calendars().keySet()) {
             try {
-                host.haCall(getEvents(calendar, from, to), (ok, data, error) -> {
-                    if (!alive) return;
+                host.haCall(getEvents(calendar, from, to), on(sent, (ok, data, error) -> {
                     pending--;
                     // A calendar removed while its read was out stays out.
-                    if (settings.calendars.containsKey(calendar)) {
+                    if (calendars().containsKey(calendar)) {
                         if (ok) {
                             fetched.put(calendar, parseResponse(data, calendar));
                             readWindows.put(calendar, window);
@@ -487,19 +744,28 @@ public final class AgendaPlugin implements KioskPlugin {
                     }
                     if (pending == 0 && fetchAgain) {
                         // A read the card asked for is dropped once it is hidden; one settings asked for still runs.
-                        boolean settingsRead = fetchAgainRequired;
+                        boolean settingsRead = fetchAgainRequired, busy = busyRetry;
                         fetchAgain = false;
                         fetchAgainRequired = false;
-                        if (settingsRead || visible) fetch(settingsRead);
+                        busyRetry = false; // dropped with the read if the card went
+                        if (settingsRead || visible) fetch(settingsRead, busy);
                     }
-                });
+                }));
                 pending++;
             } catch (UnsupportedOperationException | LinkageError olderHost) {
                 noHomeAssistant = true;
                 break;
             } catch (IllegalStateException busy) {
                 errors.put(calendar, "busy, trying again at the next refresh");
+                refused = true;
             }
+        }
+        if (refused && pending > 0 && !retrying) {
+            // With reads out, again once they are back rather than at the next refresh. Once only, so a KS that
+            // stays full cannot keep the plugin reading back to back.
+            fetchAgain = true;
+            fetchAgainRequired |= required;
+            busyRetry = true;
         }
         // A batch that starts, or that KS turned away whole, can change what the card may say, and no answer may come.
         refresh();
@@ -538,10 +804,10 @@ public final class AgendaPlugin implements KioskPlugin {
     /** Keep the full answers in fetched, so editing filters can restore events without another read. */
     private void merge() {
         List<AgendaEvent> all = new ArrayList<>();
-        for (String calendar : settings.calendars.keySet()) {
-            List<AgendaEvent> found = fetched.get(calendar);
+        for (Map.Entry<String, AgendaSettings.Style> calendar : calendars().entrySet()) {
+            List<AgendaEvent> found = fetched.get(calendar.getKey());
             if (found != null) for (AgendaEvent event : found) {
-                if (!settings.calendars.get(calendar).hides(event.summary)) all.add(event);
+                if (!calendar.getValue().hides(event.summary)) all.add(event);
             }
         }
         events = Collections.unmodifiableList(all);
@@ -566,11 +832,14 @@ public final class AgendaPlugin implements KioskPlugin {
         Agenda.Window covered = settings.emptyMessage == null ? null : covered();
         String empty = covered != null && covered.covers(ZonedDateTime.now(clock()), settings.days) ? settings.emptyMessage : null;
         boolean wanted = showing && (!events.isEmpty() || empty != null);
+        // The kiosk can change a calendar's color or name with no settings change.
+        Map<String, AgendaSettings.Style> calendars = calendars();
         try {
-            if (wanted && (!shown || !events.equals(shownEvents) || !settings.equals(shownSettings)
+            if (wanted && (!shown || !events.equals(shownEvents) || !settings.equals(shownSettings) || !calendars.equals(shownCalendars)
                     || !Objects.equals(empty, shownEmpty) || !Objects.equals(covered, shownCovered) || !Arrays.equals(night, shownNight))) {
-                host.showOverlay(OVERLAY, spec(settings), new AgendaCard(events, settings, empty, covered, night, tap(settings)));
+                host.showOverlay(OVERLAY, spec(settings), new AgendaCard(events, settings, calendars, empty, covered, night, tap(settings)));
                 shown = true;
+                shownCalendars = calendars;
                 shownEvents = events;
                 shownSettings = settings;
                 shownEmpty = empty;
@@ -608,12 +877,12 @@ public final class AgendaPlugin implements KioskPlugin {
         return () -> {
             // The card's click runs on the main thread, where an exception would end the app.
             try {
-                tapHost.executeCommand(command, arguments, (ok, data, error) -> {
-                    if (ok || !alive) return;
+                tapHost.executeCommand(command, arguments, on(tapHost, (ok, data, error) -> {
+                    if (ok) return;
                     tapHost.status("launchApp".equals(command)
                         ? "Could not open the app: " + error + ". Opening apps needs Kiosk Satellite 2026.10.39 or later."
                         : "Could not open the calendar: " + error + ".", true);
-                });
+                }));
             } catch (RuntimeException refused) {
                 // Over KS's command limits, or the session ended: this tap does nothing.
             }
@@ -629,7 +898,7 @@ public final class AgendaPlugin implements KioskPlugin {
         final int attempt = ++appAttempt;
         appListing = true;
         try {
-            host.executeCommand("getLauncherApps", Collections.<String, Object>emptyMap(), (ok, data, error) -> {
+            host.executeCommand("getLauncherApps", Collections.<String, Object>emptyMap(), on(host, (ok, data, error) -> {
                 if (!alive || attempt != appAttempt) return;
                 appListing = false;
                 String run = appRun;
@@ -653,7 +922,7 @@ public final class AgendaPlugin implements KioskPlugin {
                 }
                 if (run != null) host.setupResult(run, "success", ids.length == 0 ? "No apps to open. Add them under Settings > App Launcher > Apps."
                     : ids.length == 1 ? "Found 1 app." : "Found " + ids.length + " apps.");
-            });
+            }));
         } catch (IllegalStateException busy) {
             appListing = false;
             if (appRun != null) host.setupResult(appRun, "error", "Kiosk Satellite is busy. Press Refresh to try again.");
@@ -679,10 +948,11 @@ public final class AgendaPlugin implements KioskPlugin {
 
     /** The span every calendar's latest answer covers, or null while one has none or one failed. */
     private Agenda.Window covered() {
-        if (!errors.isEmpty() || settings.calendars.isEmpty()) return null;
+        Set<String> calendars = calendars().keySet();
+        if (!errors.isEmpty() || calendars.isEmpty()) return null;
         Instant from = Instant.MIN;
         Instant until = Instant.MAX;
-        for (String calendar : settings.calendars.keySet()) {
+        for (String calendar : calendars) {
             Agenda.Window read = readWindows.get(calendar);
             if (read == null) return null;
             if (read.from.isAfter(from)) from = read.from;
@@ -698,12 +968,18 @@ public final class AgendaPlugin implements KioskPlugin {
 
     private void report() {
         if (host == null) return;
+        boolean fromKiosk = settings.kioskCalendars && !kioskUnsupported;
+        int calendars = calendars().size();
         if (noHomeAssistant) {
             host.status("Reading calendars needs Kiosk Satellite 2026.10.25 or later.", true);
-        } else if (settings.calendars.isEmpty()) {
-            host.status("Add a calendar in Settings.", true);
+        } else if (fromKiosk && kiosk == null) {
+            host.status("Reading the kiosk's calendars…", false);
+        } else if (fromKiosk && calendars == 0) {
+            host.status("Kiosk Satellite shows no calendars. Turn one on or show its chip under Settings > Calendar.", false);
+        } else if (calendars == 0) {
+            host.status(note() + "Add a calendar in Settings.", true);
         } else if (refreshError != null) {
-            host.status("Auto-refresh stopped: " + refreshError + ". Events update only when the screensaver or preview starts or a calendar setting changes.", true);
+            host.status(note() + "Auto-refresh stopped: " + refreshError + ". Events update only when the screensaver or preview starts or a calendar setting changes.", true);
         } else if (!errors.isEmpty()) {
             StringBuilder text = new StringBuilder();
             for (Map.Entry<String, String> error : errors.entrySet()) {
@@ -711,16 +987,22 @@ public final class AgendaPlugin implements KioskPlugin {
                 boolean tooLarge = error.getValue() != null && error.getValue().startsWith("too_large");
                 text.append(error.getKey()).append(tooLarge ? " has more event detail than fits. Lower Days ahead." : ": " + error.getValue() + ".");
             }
-            host.status(text.toString(), true);
+            host.status(note() + text, true);
         } else if (awaitingAlarm && Boolean.TRUE.equals(saverActive) && !previewing) {
-            host.status("Waiting for Kiosk Satellite to report its alarm state.", false);
+            host.status(note() + "Waiting for Kiosk Satellite to report its alarm state.", false);
         } else if (fetched.isEmpty()) {
-            host.status("Reading calendars.", false);
+            host.status(note() + "Reading calendars.", false);
         } else {
             String count = events.size() == 1 ? "1 event" : events.size() + " events";
-            int calendars = settings.calendars.size();
-            host.status(count + " from " + calendars + (calendars == 1 ? " calendar. " : " calendars. ")
+            String from = fromKiosk && kioskTotal > calendars ? calendars + " of " + kioskTotal + " calendars" : calendars + (calendars == 1 ? " calendar" : " calendars");
+            host.status(note() + count + " from " + from + (fromKiosk ? " from Kiosk Satellite. " : ". ")
                 + (shown ? "Showing." : "Shows with the screensaver."), false);
         }
+    }
+
+    /** Leads the status while the kiosk's calendars were asked for on a KS that has none. */
+    private String note() {
+        return settings.kioskCalendars && kioskUnsupported
+            ? "The kiosk's calendars need Kiosk Satellite after 2026.12.16; showing the calendars chosen below. " : "";
     }
 }
