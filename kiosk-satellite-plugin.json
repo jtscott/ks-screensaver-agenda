@@ -3,7 +3,7 @@
   "apiVersion": 1,
   "id": "screensaver-agenda",
   "name": "Screensaver Agenda",
-  "version": "2.8.0",
+  "version": "2.8.1",
   "minAndroidSdk": 26,
   "minAppVersion": "2026.11.1",
   "entryClass": "agenda.ks.AgendaPlugin",
@@ -45,7 +45,7 @@
         "The kiosk's calendars"
       ],
       "group": "Calendar",
-      "description": "Chosen below reads the calendars in the list. The kiosk's calendars follows Settings > Calendar instead: its calendars in its order, with their chip names and colors, leaving out any a chip hides and a private calendar while another profile is active. It takes the first 6 and needs a Kiosk Satellite release after 2026.12.16; older releases show the calendars chosen below. With none to show, the card hides."
+      "description": "Chosen below reads the calendars in the list. The kiosk's calendars follows Settings > Calendar: its calendars in order, with their chip names and colors, leaving out hidden chips and another profile's private calendars. It takes the first 6 and needs Kiosk Satellite after 2026.12.16; older releases use the calendars chosen below. With none to show, the card hides."
     },
     {
       "key": "calendars",
