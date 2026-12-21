@@ -148,6 +148,8 @@ The plugin reads the alarm phase locally from KS, and with **The kiosk's calenda
 
 Needs JDK 17+, Python 3 and an Android SDK with platform 35 and build-tools.
 
+Maintenance follows a two-week cycle; see [MAINTENANCE.md](MAINTENANCE.md) for its scope and rules.
+
 ```sh
 export JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home
 export ANDROID_HOME=$HOME/Library/Android/sdk
@@ -180,4 +182,4 @@ For testing a local build, install `dist/screensaver-agenda-<version>.zip` with 
 
 Releases are built by GitHub Actions: publishing a GitHub release tagged `vX.Y.Z` runs `.github/workflows/build.yml`, which tests, builds and attaches the manifest, ZIP and checksum. The tag sets the version.
 
-`sdk/` and `tools/` come from the official [kiosk-satellite-plugins](https://github.com/jxlarrea/kiosk-satellite-plugins) repository (Apache-2.0), last refreshed 2026-12-20. `tools/community_plugins.py` adds one change: it checks each DEX file's declared size and reads at most the 4 MB limit, so a small compressed JAR cannot expand in memory before it is refused, and it refuses a forged size or broken data as an invalid JAR. To refresh again, copy its `sdk/` and `tools/` over these, keep that change and its test, and set the test list in `tools/test.py` back to `agenda.ks.AgendaTest`.
+`sdk/` and `tools/` come from the official [kiosk-satellite-plugins](https://github.com/jxlarrea/kiosk-satellite-plugins) repository (Apache-2.0), last refreshed 2026-12-20. `tools/community_plugins.py` adds one change: it checks each DEX file's declared size and reads at most its declared size, so a small compressed JAR cannot expand in memory before it is refused, and it refuses a forged size or broken data as an invalid JAR. To refresh again, copy its `sdk/` and `tools/` over these, keep that change and its test, and set the test list in `tools/test.py` back to `agenda.ks.AgendaTest`.
