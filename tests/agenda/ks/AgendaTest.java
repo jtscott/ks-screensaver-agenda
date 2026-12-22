@@ -217,6 +217,7 @@ public final class AgendaTest {
     }
 
     public static void main(String[] args) {
+        missingCalendar();
         kioskAlarms();
         kioskCalendars();
         eventFilters();
@@ -1311,6 +1312,197 @@ public final class AgendaTest {
         host.pendingRead.onResult(true, false, null);
         plugin.onEvent("ks.screensaver.state", settings("active", false));
         assert host.calls.size() == hidden && host.haSubscriptions.isEmpty() && host.haCalls.isEmpty();
+    }
+
+    /** A calendar HA has no entity for yet keeps its events and backs off, instead of erroring at every refresh. */
+    static void missingCalendar() {
+        Host host = new Host();
+        AgendaPlugin plugin = new AgendaPlugin();
+        plugin.clock = Clock.fixed(NOW.toInstant(), ZONE);
+        List<Runnable> retries = new ArrayList<>();
+        List<Long> delays = new ArrayList<>();
+        plugin.later = (task, millis) -> { retries.add(task); delays.add(millis); };
+        String notYet = "home_assistant_error: Service call requested response data but did not match any entities";
+        Map<String, Object> standup = event("Standup", "2026-10-09T09:00:00-06:00", "2026-10-09T09:15:00-06:00");
+        List<Object> two = new ArrayList<>();
+        two.add(settings("calendar", "calendar.family"));
+        two.add(settings("calendar", "calendar.work"));
+        plugin.start(host, settings("calendars", two));
+        host.pendingRead.onResult(true, true, null);
+        while (!host.haCalls.isEmpty()) {
+            String calendar = host.haCalls.keySet().iterator().next();
+            host.haCalls.remove(calendar).onResult(true, calendar.equals("calendar.work") ? answer(calendar, standup) : answer(calendar), null);
+        }
+        assert host.calls.get(host.calls.size() - 1).equals("show");
+
+        // After an HA restart work's entity is gone: its event stays, and it is read again in 30 s, not every refresh.
+        plugin.onEvent("ks.ha.subscription." + AgendaPlugin.REFRESH, settings("type", "event"));
+        host.haCalls.remove("calendar.family").onResult(true, answer("calendar.family"), null);
+        host.haCalls.remove("calendar.work").onResult(false, null, notYet);
+        assert host.calls.get(host.calls.size() - 1).equals("show") : "the event already read stays";
+        assert host.status.contains("calendar.work: not available in Home Assistant, trying again in 30 s") : host.status;
+        assert delays.equals(Collections.singletonList(30_000L)) : delays;
+        plugin.onEvent("ks.ha.subscription." + AgendaPlugin.REFRESH, settings("type", "event"));
+        assert host.haCalls.keySet().equals(Collections.singleton("calendar.family")) : "a missing calendar waits for its retry";
+        host.haCalls.remove("calendar.family").onResult(true, answer("calendar.family"), null);
+
+        // Each retry reads only the missing calendar; still missing, the wait doubles to 8 min, then is an hour.
+        long at = 0;
+        for (long wait : new long[] {30, 60, 120, 240, 480}) {
+            at += wait;
+            plugin.clock = Clock.fixed(NOW.toInstant().plusSeconds(at).minusMillis(500), ZONE); // half a second early counts
+            retries.remove(retries.size() - 1).run();
+            assert host.haCalls.keySet().equals(Collections.singleton("calendar.work")) : host.haCalls.keySet();
+            host.haCalls.remove("calendar.work").onResult(false, null, notYet);
+            assert delays.get(delays.size() - 1) == (wait == 480 ? 3_600_000L : wait * 2000) : wait + " " + delays;
+        }
+        assert host.status.contains("trying again in 1 h") : host.status;
+        // The clock stepping back two hours does not strand it: the next refresh reads it.
+        plugin.clock = Clock.fixed(NOW.toInstant().plusSeconds(at - 7200), ZONE);
+        plugin.onEvent("ks.ha.subscription." + AgendaPlugin.REFRESH, settings("type", "event"));
+        assert host.haCalls.containsKey("calendar.work") : "a clock stepped back past the wait counts as due";
+        host.haCalls.remove("calendar.family").onResult(true, answer("calendar.family"), null);
+        host.haCalls.remove("calendar.work").onResult(false, null, notYet);
+        plugin.clock = Clock.fixed(NOW.toInstant().plusSeconds(at), ZONE);
+
+        // An HA reconnect reads it at once and starts the waits over.
+        plugin.onEvent("ks.ha.subscription." + AgendaPlugin.REFRESH, settings("type", "resubscribed"));
+        assert host.haCalls.containsKey("calendar.work") : "a reconnect reads a missing calendar at once";
+        host.haCalls.remove("calendar.family").onResult(true, answer("calendar.family"), null);
+        host.haCalls.remove("calendar.work").onResult(false, null, notYet);
+        assert delays.get(delays.size() - 1) == 30_000L : delays;
+        // A retry queued before is stale now and reads nothing.
+        int queuedNow = retries.size();
+        retries.remove(0).run();
+        assert host.haCalls.isEmpty() && retries.size() == queuedNow - 1 : "a stale retry neither reads nor queues another";
+
+        // So does a settings change, and two missing calendars each keep their own fast retries.
+        plugin.configure(settings("calendars", two, "days", 5));
+        assert host.haCalls.containsKey("calendar.work") : "a settings change reads a missing calendar at once";
+        host.haCalls.remove("calendar.work").onResult(false, null, notYet);
+        assert delays.get(delays.size() - 1) == 30_000L && host.status.contains("in 30 s") : "a read before the wait is up keeps the wait: " + delays;
+        plugin.clock = Clock.fixed(NOW.toInstant().plusSeconds(at + 20), ZONE);
+        int armed = delays.size();
+        host.haCalls.remove("calendar.family").onResult(false, null, notYet); // family misses too, 20 s later
+        assert delays.size() == armed : "work's earlier retry stays armed; it re-arms for family when it runs: " + delays;
+        plugin.clock = Clock.fixed(NOW.toInstant().plusSeconds(at + 30), ZONE);
+        retries.remove(retries.size() - 1).run();
+        assert host.haCalls.keySet().equals(Collections.singleton("calendar.work")) : host.haCalls.keySet();
+        assert delays.get(delays.size() - 1) == 20_000L : "family still gets its own retry: " + delays;
+        host.haCalls.remove("calendar.work").onResult(true, answer("calendar.work", standup), null);
+        plugin.clock = Clock.fixed(NOW.toInstant().plusSeconds(at + 50), ZONE);
+        retries.remove(retries.size() - 1).run();
+        assert host.haCalls.keySet().equals(Collections.singleton("calendar.family")) : host.haCalls.keySet();
+        host.haCalls.remove("calendar.family").onResult(true, answer("calendar.family"), null);
+        assert !host.statusError : host.status;
+
+        // Just after HA starts, calendar.get_events may not exist yet: that waits the same way.
+        plugin.onEvent("ks.ha.subscription." + AgendaPlugin.REFRESH, settings("type", "event"));
+        host.haCalls.remove("calendar.family").onResult(true, answer("calendar.family"), null);
+        host.haCalls.remove("calendar.work").onResult(false, null, "service_not_found: Action calendar.get_events not found.");
+        assert delays.get(delays.size() - 1) == 30_000L && host.status.contains("trying again in 30 s") : delays + " " + host.status;
+        // Due while the card is hidden: the status says it waits for the card, and the read comes when it shows.
+        Runnable notFoundRetry = retries.remove(retries.size() - 1);
+        plugin.onEvent("ks.screensaver.state", settings("active", false));
+        plugin.clock = Clock.fixed(NOW.toInstant().plusSeconds(at + 90), ZONE);
+        notFoundRetry.run();
+        assert host.haCalls.isEmpty() && host.status.contains("trying again when the agenda shows") : host.status;
+        plugin.onEvent("ks.screensaver.state", settings("active", true));
+        host.pendingRead.onResult(true, true, null);
+        assert host.haCalls.containsKey("calendar.work") : "the read comes when the card shows";
+        host.haCalls.remove("calendar.family").onResult(true, answer("calendar.family"), null);
+        host.haCalls.remove("calendar.work").onResult(true, answer("calendar.work", standup), null);
+
+        // Other errors keep the 10-minute refresh as before, and a later miss starts at 30 s again.
+        plugin.onEvent("ks.ha.subscription." + AgendaPlugin.REFRESH, settings("type", "event"));
+        host.haCalls.remove("calendar.family").onResult(true, answer("calendar.family"), null);
+        host.haCalls.remove("calendar.work").onResult(false, null, notYet);
+        plugin.clock = Clock.fixed(NOW.toInstant().plusSeconds(at + 120), ZONE);
+        retries.remove(retries.size() - 1).run();
+        int queuedBefore = retries.size();
+        host.haCalls.remove("calendar.work").onResult(false, null, "unknown_error");
+        assert retries.size() == queuedBefore;
+        plugin.onEvent("ks.ha.subscription." + AgendaPlugin.REFRESH, settings("type", "event"));
+        assert host.haCalls.containsKey("calendar.work");
+        host.haCalls.remove("calendar.family").onResult(true, answer("calendar.family"), null);
+        host.haCalls.remove("calendar.work").onResult(false, null, notYet);
+        assert delays.get(delays.size() - 1) == 30_000L : "a miss after another error starts over: " + delays;
+
+        // Removing a missing calendar forgets its wait: added back after it, a miss starts at 30 s, not 1 min.
+        plugin.configure(settings("calendars", Collections.<Object>singletonList(settings("calendar", "calendar.family"))));
+        host.haCalls.remove("calendar.family").onResult(true, answer("calendar.family"), null);
+        plugin.clock = Clock.fixed(NOW.toInstant().plusSeconds(at + 200), ZONE);
+        plugin.configure(settings("calendars", two));
+        host.haCalls.remove("calendar.family").onResult(true, answer("calendar.family"), null);
+        int armedBefore = delays.size();
+        host.haCalls.remove("calendar.work").onResult(false, null, notYet);
+        // The retry armed for the removed calendar's old wait is past by the clock (as after the device sleeps): it must not hold this one back.
+        assert delays.size() == armedBefore + 1 && delays.get(delays.size() - 1) == 30_000L : "a retry is armed: " + delays;
+        assert host.status.contains("calendar.work: not available in Home Assistant, trying again in 30 s") : "a removed calendar's wait is forgotten: " + host.status;
+
+        // A restart forgets the waits too, and the old session's retry does nothing.
+        Runnable old = retries.get(retries.size() - 1);
+        plugin.clock = Clock.fixed(NOW.toInstant().plusSeconds(at + 260), ZONE);
+        plugin.stop();
+        host.haSubscriptions.clear(); // KS drops a stopped plugin's subscriptions
+        plugin.start(host, settings("calendars", two));
+        host.pendingRead.onResult(true, true, null);
+        while (!host.haCalls.isEmpty()) {
+            String calendar = host.haCalls.keySet().iterator().next();
+            host.haCalls.remove(calendar).onResult(false, null, calendar.equals("calendar.work") ? notYet : "unknown_error");
+        }
+        assert delays.get(delays.size() - 1) == 30_000L && host.status.contains("calendar.work: not available in Home Assistant, trying again in 30 s")
+            : "a restart starts the waits over: " + delays + " " + host.status;
+        int queuedNow2 = retries.size();
+        old.run();
+        assert host.haCalls.isEmpty() && retries.size() == queuedNow2 : "the old session's retry does nothing";
+
+        // Due while a refresh is out, and the card hides before it is back: the status says it waits for the card.
+        Runnable dueRetry = retries.get(retries.size() - 1);
+        plugin.clock = Clock.fixed(NOW.toInstant().plusSeconds(at + 288), ZONE);
+        plugin.onEvent("ks.ha.subscription." + AgendaPlugin.REFRESH, settings("type", "event"));
+        assert host.haCalls.keySet().equals(Collections.singleton("calendar.family")) : host.haCalls.keySet();
+        plugin.clock = Clock.fixed(NOW.toInstant().plusSeconds(at + 290), ZONE);
+        dueRetry.run();
+        assert host.haCalls.keySet().equals(Collections.singleton("calendar.family")) : "the retry waits for the refresh out";
+        plugin.onEvent("ks.screensaver.state", settings("active", false));
+        host.haCalls.remove("calendar.family").onResult(true, answer("calendar.family"), null);
+        assert host.haCalls.isEmpty() && host.status.contains("calendar.work: not available in Home Assistant, trying again when the agenda shows")
+            : host.status;
+
+        // A reconnect while a read from before it is out: that read's late miss does not keep the calendar from the new read.
+        plugin.onEvent("ks.screensaver.state", settings("active", true));
+        host.pendingRead.onResult(true, true, null);
+        assert host.haCalls.keySet().equals(new HashSet<>(Arrays.asList("calendar.family", "calendar.work"))) : host.haCalls.keySet();
+        plugin.onEvent("ks.ha.subscription." + AgendaPlugin.REFRESH, settings("type", "resubscribed"));
+        host.haCalls.remove("calendar.work").onResult(false, null, notYet);
+        host.haCalls.remove("calendar.family").onResult(true, answer("calendar.family"), null);
+        assert host.haCalls.keySet().equals(new HashSet<>(Arrays.asList("calendar.family", "calendar.work")))
+            : "the reconnect's read is a full one and includes it: " + host.haCalls.keySet();
+
+        // A full refresh and a missing-only retry both waiting on a read out: the read that follows is the full one.
+        host.haCalls.remove("calendar.family").onResult(true, answer("calendar.family"), null);
+        host.haCalls.remove("calendar.work").onResult(false, null, notYet); // due 30 s on
+        Runnable workRetry = retries.get(retries.size() - 1);
+        plugin.clock = Clock.fixed(NOW.toInstant().plusSeconds(at + 318), ZONE);
+        plugin.onEvent("ks.ha.subscription." + AgendaPlugin.REFRESH, settings("type", "event"));
+        assert host.haCalls.keySet().equals(Collections.singleton("calendar.family")) : host.haCalls.keySet();
+        plugin.onEvent("ks.ha.subscription." + AgendaPlugin.REFRESH, settings("type", "event")); // waits: a full read
+        plugin.clock = Clock.fixed(NOW.toInstant().plusSeconds(at + 320), ZONE);
+        workRetry.run(); // waits too: missing-only
+        host.haCalls.remove("calendar.family").onResult(true, answer("calendar.family"), null);
+        assert host.haCalls.keySet().equals(new HashSet<>(Arrays.asList("calendar.family", "calendar.work")))
+            : "the waiting full refresh is not narrowed to the missing calendars: " + host.haCalls.keySet();
+
+        // Refused as busy before its wait is up: it is due now, so the next refresh reads it, as the status says.
+        host.haCalls.remove("calendar.family").onResult(true, answer("calendar.family"), null);
+        host.haCalls.remove("calendar.work").onResult(false, null, notYet); // waits 1 min
+        host.callBusy = true;
+        plugin.configure(settings("calendars", two, "days", 6));
+        host.callBusy = false;
+        assert host.haCalls.isEmpty() && host.status.contains("calendar.work: busy, trying again at the next refresh") : host.status;
+        plugin.onEvent("ks.ha.subscription." + AgendaPlugin.REFRESH, settings("type", "event"));
+        assert host.haCalls.containsKey("calendar.work") : "the refresh after a busy refusal reads it: " + host.haCalls.keySet();
     }
 
     static void viewGoneAndAlarm() {

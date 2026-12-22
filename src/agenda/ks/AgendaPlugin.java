@@ -110,11 +110,19 @@ public final class AgendaPlugin implements KioskPlugin {
     private boolean fetchAgain;
     /** That read came from start or a settings change, so it runs even if the card is hidden by then. */
     private boolean fetchAgainRequired;
+    /** Every read waiting was a retry of missing calendars, so it reads only those. */
+    private boolean fetchAgainMissingOnly;
     /** The latest answer per calendar. It stays until the next one lands, so a refresh never blanks the card. */
     private final Map<String, List<AgendaEvent>> fetched = new HashMap<>();
     /** The span each calendar's latest answer was read for, so the empty message knows what it covers. */
     private final Map<String, Agenda.Window> readWindows = new HashMap<>();
     private final Map<String, String> errors = new LinkedHashMap<>();
+    /** Calendars Home Assistant has no entity for (yet), as {retry at, delay} in ms: skipped until then, so HA's log stays quiet. */
+    private final Map<String, long[]> missing = new HashMap<>();
+    /** Only the latest queued read for missing calendars runs; it is timed for the earliest one due. */
+    private int missingToken;
+    /** When the armed retry fires, by the clock, or MAX_VALUE with none armed. A later calendar never replaces an earlier retry. */
+    private long missingQueuedAt = Long.MAX_VALUE;
     /** The kiosk's shown calendars as {entity, name, color}, hidden chips left out, in KS order; null until KS answers. */
     private volatile List<String[]> kiosk;
     /** Bumped by each calendars.state, profile switch and source change, so an older getCalendars answer is ignored. */
@@ -172,10 +180,14 @@ public final class AgendaPlugin implements KioskPlugin {
         pending = 0;
         fetchAgain = false;
         fetchAgainRequired = false;
+        fetchAgainMissingOnly = false;
         busyRetry = false;
         fetched.clear();
         readWindows.clear();
         errors.clear();
+        missing.clear();
+        missingToken++;
+        missingQueuedAt = Long.MAX_VALUE;
         events = Collections.emptyList();
         shown = false;
         shownEvents = null;
@@ -368,6 +380,7 @@ public final class AgendaPlugin implements KioskPlugin {
         Set<String> now = calendars().keySet();
         fetched.keySet().retainAll(now);
         errors.keySet().retainAll(now);
+        missing.keySet().retainAll(now);
         readWindows.keySet().retainAll(now);
         merge();
         refresh();
@@ -484,6 +497,7 @@ public final class AgendaPlugin implements KioskPlugin {
         boolean refetch = !now.equals(before) || next.days != days;
         fetched.keySet().retainAll(now);
         errors.keySet().retainAll(now);
+        missing.keySet().retainAll(now);
         readWindows.keySet().retainAll(now);
         merge();
         if (refetch) fetch(true);
@@ -531,9 +545,16 @@ public final class AgendaPlugin implements KioskPlugin {
                 refreshError = message != null ? message.toString() : "ended";
                 report();
             } else if ("event".equals(type) || "resubscribed".equals(type)) {
-                // A reconnect may have missed changes, so it reads again too.
+                // A reconnect may have missed changes, so it reads again too. HA likely restarted: missing calendars start over.
+                boolean reconnected = "resubscribed".equals(type);
+                if (reconnected) {
+                    missing.clear();
+                    missingToken++;
+                    missingQueuedAt = Long.MAX_VALUE;
+                }
                 refreshError = null;
-                fetch(false);
+                // Required after a reconnect, so a calendar a late answer from before put back is still read now.
+                fetch(reconnected);
             }
         } else if (event.equals("settings.page")) {
             // Read the calendars while someone looks at the settings, so the picker is fresh without polling.
@@ -701,11 +722,14 @@ public final class AgendaPlugin implements KioskPlugin {
 
     /** One calendar.get_events per calendar, so a calendar too big for KS's 32 KB answer limit only costs itself. */
     private void fetch(boolean required) {
-        fetch(required, false);
+        fetch(required, false, false);
     }
 
-    /** retrying: this is the one retry of a batch KS turned partly away, so its own refusals wait for the next refresh. */
-    private void fetch(boolean required, boolean retrying) {
+    /**
+     * retrying: this is the one retry of a batch KS turned partly away, so its own refusals wait for the next refresh.
+     * missingOnly: only the missing calendars that are due. A required read (start, settings) reads them all.
+     */
+    private void fetch(boolean required, boolean retrying, boolean missingOnly) {
         final PluginHost sent = host;
         if (!alive || host == null || noHomeAssistant) {
             report();
@@ -713,6 +737,7 @@ public final class AgendaPlugin implements KioskPlugin {
         }
         // KS allows 8 pending requests, so a second read waits instead of overlapping the first.
         if (pending > 0) {
+            fetchAgainMissingOnly = (!fetchAgain || fetchAgainMissingOnly) && missingOnly;
             fetchAgain = true;
             fetchAgainRequired |= required;
             busyRetry &= retrying; // a new request gets its own retry, not the last batch's spent one
@@ -727,6 +752,8 @@ public final class AgendaPlugin implements KioskPlugin {
         final Agenda.Window window = new Agenda.Window(from.toInstant(), to.toInstant());
         boolean refused = false;
         for (final String calendar : calendars().keySet()) {
+            long[] gone = missing.get(calendar);
+            if (missingOnly && gone == null || gone != null && !required && !due(gone)) continue;
             try {
                 host.haCall(getEvents(calendar, from, to), on(sent, (ok, data, error) -> {
                     pending--;
@@ -736,19 +763,25 @@ public final class AgendaPlugin implements KioskPlugin {
                             fetched.put(calendar, parseResponse(data, calendar));
                             readWindows.put(calendar, window);
                             errors.remove(calendar);
+                            missing.remove(calendar);
+                        } else if (error != null && (error.contains("did not match any entities") || error.startsWith("service_not_found"))) {
+                            missing(sent, calendar);
                         } else {
                             errors.put(calendar, error);
+                            missing.remove(calendar); // a later miss starts at 30 s again
                         }
                         merge();
                         refresh();
                     }
                     if (pending == 0 && fetchAgain) {
                         // A read the card asked for is dropped once it is hidden; one settings asked for still runs.
-                        boolean settingsRead = fetchAgainRequired, busy = busyRetry;
+                        boolean settingsRead = fetchAgainRequired, busy = busyRetry, onlyMissing = fetchAgainMissingOnly;
                         fetchAgain = false;
                         fetchAgainRequired = false;
+                        fetchAgainMissingOnly = false;
                         busyRetry = false; // dropped with the read if the card went
-                        if (settingsRead || visible) fetch(settingsRead, busy);
+                        if (settingsRead || visible) fetch(settingsRead, busy, onlyMissing);
+                        else waitForShow();
                     }
                 }));
                 pending++;
@@ -756,6 +789,8 @@ public final class AgendaPlugin implements KioskPlugin {
                 noHomeAssistant = true;
                 break;
             } catch (IllegalStateException busy) {
+                // A missing calendar keeps its wait but is due now, so the busy retry or the next refresh reads it, as the status says.
+                if (gone != null) gone[0] = clock().millis();
                 errors.put(calendar, "busy, trying again at the next refresh");
                 refused = true;
             }
@@ -763,12 +798,65 @@ public final class AgendaPlugin implements KioskPlugin {
         if (refused && pending > 0 && !retrying) {
             // With reads out, again once they are back rather than at the next refresh. Once only, so a KS that
             // stays full cannot keep the plugin reading back to back.
+            fetchAgainMissingOnly = (!fetchAgain || fetchAgainMissingOnly) && missingOnly;
             fetchAgain = true;
             fetchAgainRequired |= required;
             busyRetry = true;
         }
         // A batch that starts, or that KS turned away whole, can change what the card may say, and no answer may come.
         refresh();
+    }
+
+    /**
+     * HA has no usable entity for the calendar (or, just after it starts, no calendar actions yet): before an integration loads it, while it is
+     * unavailable, or once it is deleted. Its events stay on the card, and it is read again in 30 s, then 1, 2, 4 and
+     * 8 min, then hourly, not at every refresh. A Home Assistant reconnect, or a change of calendars or days, reads it at once.
+     */
+    private void missing(PluginHost sent, String calendar) {
+        long[] last = missing.get(calendar);
+        // A read before the wait was up (settings, a new kiosk calendar) keeps the wait rather than climbing.
+        long delay = last == null ? 30_000 : !due(last) ? last[1] : last[1] < 480_000 ? last[1] * 2 : 3_600_000;
+        missing.put(calendar, new long[] {clock().millis() + delay, delay});
+        errors.put(calendar, "not available in Home Assistant, trying again in "
+            + (delay < 60_000 ? delay / 1000 + " s" : delay < 3_600_000 ? delay / 60_000 + " min" : "1 h"));
+        queueMissing(sent);
+    }
+
+    /** Due a second early, or when the clock stepped back past its whole wait. */
+    private boolean due(long[] gone) {
+        long now = clock().millis();
+        return now >= gone[0] - 1_000 || gone[0] - now > gone[1];
+    }
+
+    /**
+     * One retry, timed for the earliest missing calendar not yet due, unless an earlier one is armed: that one re-arms
+     * when it runs. Those due already are read with the next batch or show.
+     */
+    private void queueMissing(final PluginHost sent) {
+        long now = clock().millis(), next = Long.MAX_VALUE;
+        for (long[] gone : missing.values()) if (!due(gone)) next = Math.min(next, gone[0]);
+        // One armed for a time already past by the clock is stale (the device slept or the clock jumped): it must not hold the rest back.
+        if (next == Long.MAX_VALUE || missingQueuedAt > now && missingQueuedAt <= next) return;
+        missingQueuedAt = next;
+        final int token = ++missingToken;
+        after(sent, () -> {
+            if (token != missingToken) return;
+            missingQueuedAt = Long.MAX_VALUE;
+            queueMissing(sent); // first, so a throw below cannot end the chain; fetch below only touches entries already due
+            if (visible) fetch(false, false, true);
+            else waitForShow();
+        }, next - now);
+    }
+
+    /** Hidden, nothing reads now: the missing calendars due are read when the card next shows, and the status says so. */
+    private void waitForShow() {
+        boolean any = false;
+        for (Map.Entry<String, long[]> gone : missing.entrySet()) {
+            if (!due(gone.getValue())) continue;
+            errors.put(gone.getKey(), "not available in Home Assistant, trying again when the agenda shows");
+            any = true;
+        }
+        if (any) report();
     }
 
     static Map<String, Object> getEvents(String calendar, ZonedDateTime from, ZonedDateTime to) {
